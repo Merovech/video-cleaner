@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import subprocess
 import sys
 import threading
@@ -14,6 +15,7 @@ from rich.console import Console
 
 from video_cleaner.config import Settings
 from video_cleaner.consolefmt import Level
+from video_cleaner.logging_setup import LOGGER_NAME, setup_logging
 from video_cleaner.progress import (
     PlainReporter,
     Progress,
@@ -24,6 +26,7 @@ from video_cleaner.progress import (
     make_reporter,
     parse_ffmpeg_progress,
     parse_mkvmerge_progress,
+    report_done,
 )
 
 BLOCK = """\
@@ -483,3 +486,59 @@ def test_rich_reporter_file_done_is_tagged_and_coloured() -> None:
     text = buf.getvalue()
     assert "[\x1b[32m OK \x1b[0m] Movie.mkv: completed" in text
     assert "[\x1b[33mWARN\x1b[0m] Other.mkv: flagged" in text
+
+
+# --- report_done: one finished item, in the run log and once on the console ------------------
+
+
+def _lines_with(path: Path, text: str) -> list[str]:
+    return [line for line in path.read_text(encoding="utf-8").splitlines() if text in line]
+
+
+@pytest.mark.parametrize("verbosity", [-1, 0, 1])
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize(
+    ("level", "logged_as"), [(Level.INFO, "INFO"), (Level.OK, "INFO"), (Level.WARN, "WARNING")]
+)
+def test_a_finished_line_is_on_the_console_once_and_in_the_log_file(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    verbosity: int,
+    live: bool,
+    level: Level,
+    logged_as: str,
+) -> None:
+    path = setup_logging(tmp_path, verbosity=verbosity)
+    out = io.StringIO()
+    console = Console(file=out, force_terminal=True, width=120, color_system=None)
+    reporter = RichReporter(console) if live else PlainReporter(60.0, out=out)
+    reporter.stage("working")
+
+    report_done(logging.getLogger(f"{LOGGER_NAME}.test"), reporter, "film.mkv: done", level)
+
+    captured = capsys.readouterr()
+    assert (out.getvalue() + captured.out + captured.err).count("film.mkv: done") == 1
+    (logged,) = _lines_with(path, "film.mkv: done")
+    assert f" {logged_as} " in logged
+
+
+def test_a_finished_line_can_be_logged_in_other_words_and_at_another_level(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = setup_logging(tmp_path, verbosity=1)
+    out = io.StringIO()
+
+    report_done(
+        logging.getLogger(f"{LOGGER_NAME}.test"),
+        PlainReporter(60.0, out=out),
+        "film.mkv: flagged",
+        Level.WARN,
+        log_text="lib/film.mkv: flagged",
+        log_level=logging.INFO,
+    )
+
+    captured = capsys.readouterr()
+    console = out.getvalue() + captured.out + captured.err
+    assert console.count("film.mkv: flagged") == 1 and "lib/film.mkv" not in console
+    (logged,) = _lines_with(path, "film.mkv: flagged")
+    assert " INFO " in logged and "lib/film.mkv: flagged" in logged

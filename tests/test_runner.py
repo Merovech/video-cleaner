@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import logging
 import os
 import re
 import sqlite3
@@ -38,6 +39,7 @@ from video_cleaner.config import Settings
 from video_cleaner.consolefmt import Level
 from video_cleaner.encode import CrfSearchResult, EncodeError
 from video_cleaner.instancelock import AlreadyRunning, instance_lock, lock_path_for
+from video_cleaner.logging_setup import LOGGER_NAME
 from video_cleaner.manifest import ManifestEntry, ManifestError, read_manifest, write_manifest
 from video_cleaner.mux import SubtitleInput
 from video_cleaner.planning import build_plan, plan_hash
@@ -786,6 +788,29 @@ def test_left_alone_closing_line_is_info(settings: Settings, state: State) -> No
     reporter = RecordingReporter()
     assert _run(settings, state, fakes, reporter=reporter).left_alone == 1
     assert reporter.done_levels == [Level.INFO]
+
+
+def test_a_files_closing_line_is_not_printed_a_second_time_by_the_log(
+    settings: Settings,
+    state: State,
+    console_log: None,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    src = _source(settings, "a.avi")
+    _plan(state, src)
+    log_file = tmp_path / "closing.log"
+    handler = logging.FileHandler(log_file, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    logging.getLogger(LOGGER_NAME).addHandler(handler)  # closed by `_close_tool_log_handlers`
+    reporter = RecordingReporter()
+
+    _run(settings, state, Fakes(), reporter=reporter)
+
+    assert [line for line in reporter.done if line.startswith("a.avi: completed")]
+    assert f"{src}: completed" not in capsys.readouterr().err
+    handler.flush()
+    assert f"INFO {src}: completed" in log_file.read_text(encoding="utf-8")
 
 
 # --- errors --------------------------------------------------------------------------------

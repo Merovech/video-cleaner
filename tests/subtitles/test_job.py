@@ -980,6 +980,17 @@ def test_stops_are_reported_as_warnings(rig: Rig) -> None:
     assert "allowance" in rig.reporter.done[-1]
 
 
+def test_a_files_result_line_is_logged_without_a_second_console_copy(
+    rig: Rig, console_log: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig.add("a.mkv")
+    with watch() as records:
+        rig.run()
+    (line,) = rig.reporter.done  # the reporter is what prints it
+    assert line not in capsys.readouterr().err
+    assert f"INFO {line}" in records
+
+
 # --- the real resolver, no credentials -----------------------------------------------------
 
 
@@ -1046,6 +1057,18 @@ def test_found_rows_whose_cache_file_is_missing_or_changed_are_looked_up_again(r
     assert lines == ["2 cached subtitle(s) missing or changed: looking them up again"]
     assert rig.state.log.count(f"downgrade {gone.name}") == 1
     assert rig.state.log.count(f"downgrade {changed.name}") == 1
+
+
+def test_the_stale_cache_warning_is_logged_without_a_second_console_copy(
+    rig: Rig, console_log: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _found_row(rig, "gone.mkv", b"two", on_disk=None)
+    line = "1 cached subtitle(s) missing or changed: looking them up again"
+    with watch() as records:
+        rig.run()
+    assert line in rig.reporter.done
+    assert line not in capsys.readouterr().err
+    assert f"WARNING {line}" in records
 
 
 def test_no_line_is_printed_when_every_cached_subtitle_is_intact(rig: Rig) -> None:
