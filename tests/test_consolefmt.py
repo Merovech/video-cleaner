@@ -8,6 +8,7 @@ import pytest
 from rich.console import Console
 
 from video_cleaner.consolefmt import (
+    FILE_ONLY,
     ConsoleLogHandler,
     Level,
     clear_active_console,
@@ -127,6 +128,15 @@ def test_log_handler_does_not_wrap_long_lines(capsys: pytest.CaptureFixture[str]
     log = _logger(ConsoleLogHandler(), "long")
     log.info("x" * 500)
     assert len(capsys.readouterr().err.splitlines()) == 1
+
+
+def test_log_handler_skips_a_record_meant_for_the_log_file_only(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    log = _logger(ConsoleLogHandler(), "file-only")
+    log.info("shown")
+    log.warning("kept off the console", extra={FILE_ONLY: True})
+    assert capsys.readouterr().err.splitlines() == ["[INFO] shown"]
 
 
 def test_lines_go_through_the_active_console_instead_of_stderr(

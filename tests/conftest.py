@@ -11,6 +11,7 @@ import keyring.backends.fail
 import pytest
 
 from video_cleaner import power
+from video_cleaner.consolefmt import ConsoleLogHandler, set_active_console
 from video_cleaner.logging_setup import LOGGER_NAME, _reset_registered_secrets
 
 
@@ -62,3 +63,18 @@ def _private_subtitle_cache(
     """
     folder = tmp_path_factory.getbasetemp() / "subtitle-cache" / uuid.uuid4().hex
     monkeypatch.setenv("VC_SUBTITLE_CACHE_DIR", str(folder))
+
+
+@pytest.fixture
+def console_log() -> Iterator[None]:
+    """The console half of the run log on the tool's logger, as a real command has it.
+
+    The test reporters print nothing, so a line that then reaches stderr came from the log.
+    """
+    set_active_console(None)
+    logger = logging.getLogger(LOGGER_NAME)
+    before = logger.level
+    logger.addHandler(ConsoleLogHandler(logging.INFO))
+    logger.setLevel(logging.DEBUG)
+    yield
+    logger.setLevel(before)  # `_close_tool_log_handlers` removes the handler

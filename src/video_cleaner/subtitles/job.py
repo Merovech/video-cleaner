@@ -37,7 +37,7 @@ from video_cleaner.consolefmt import Level
 from video_cleaner.logging_setup import printable as _printable
 from video_cleaner.paths import name_key, name_under, record_key
 from video_cleaner.probe import MediaInfo, ProbeError, probe
-from video_cleaner.progress import Reporter
+from video_cleaner.progress import Reporter, report_done
 from video_cleaner.state import (
     IN_PROGRESS,
     FileRecord,
@@ -350,8 +350,7 @@ class _Job:
                     _log.warning("%s: %s; looking it up again", _printable(sub.path.name), exc)
         if stale:
             line = f"{stale} cached subtitle(s) missing or changed: looking them up again"
-            _log.warning("%s", line)
-            self.reporter.file_done(line, Level.WARN)
+            report_done(_log, self.reporter, line, Level.WARN)
 
     # -- selection --------------------------------------------------------------------------
 
@@ -397,8 +396,7 @@ class _Job:
 
     def _say(self, tag: str, rec: FileRecord, text: str, level: Level = Level.INFO) -> None:
         line = f"{tag} {_printable(rec.path.name)}: {text}"
-        _log.log(logging.WARNING if level is Level.WARN else logging.INFO, "%s", line)
-        self.reporter.file_done(line, level)
+        report_done(_log, self.reporter, line, level)
 
     def _process(self, tag: str, remaining: int, rec: FileRecord, sub: SubtitleRecord) -> str:
         """Resolve one file and store the result; the reason to stop the job, or ""."""

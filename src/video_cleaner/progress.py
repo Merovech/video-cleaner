@@ -6,6 +6,7 @@ not, an in-place `rich` display on a TTY and rate-limited plain lines otherwise.
 
 from __future__ import annotations
 
+import logging
 import re
 import sys
 import threading
@@ -28,6 +29,7 @@ from rich.progress import Progress as RichProgress
 
 from video_cleaner.config import Settings
 from video_cleaner.consolefmt import (
+    FILE_ONLY,
     Level,
     clear_active_console,
     encodable,
@@ -151,6 +153,26 @@ class Reporter(Protocol):
     def heartbeat(self, label: str, elapsed_s: float) -> None: ...
 
     def file_done(self, summary: str, level: Level = Level.INFO) -> None: ...
+
+
+def report_done(
+    log: logging.Logger,
+    reporter: Reporter,
+    line: str,
+    level: Level = Level.INFO,
+    *,
+    log_text: str | None = None,
+    log_level: int | None = None,
+) -> None:
+    """A finished item: one line in the run log file, one on the console (printed by *reporter*).
+
+    The file gets *log_text* (default *line*) at *log_level* (default WARNING for a warning,
+    otherwise INFO). Logging the line as an ordinary record would print it a second time.
+    """
+    if log_level is None:
+        log_level = logging.WARNING if level is Level.WARN else logging.INFO
+    log.log(log_level, "%s", line if log_text is None else log_text, extra={FILE_ONLY: True})
+    reporter.file_done(line, level)
 
 
 class PlainReporter:

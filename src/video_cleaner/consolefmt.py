@@ -49,6 +49,11 @@ _STYLES = {
 }
 
 
+#: A log record with this attribute set goes to the run log file only: its text reaches the
+#: console another way (see `progress.report_done`).
+FILE_ONLY = "file_only"
+
+
 def tag(level: Level) -> str:
     """``"[ OK ]"``, ``"[INFO]"``, ``"[WARN]"``, ``"[FAIL]"`` or ``"[VERB]"`` (uncoloured)."""
     return f"[{_TAGS[level]}]"
@@ -124,7 +129,7 @@ class ConsoleLogHandler(logging.Handler):
     """Console half of the run log: ``[LEVEL] message`` lines, coloured on a terminal.
 
     Writes to stderr unless a live bar is active (see `set_active_console`), in which case
-    the line appears above the bar.
+    the line appears above the bar. A record marked `FILE_ONLY` is not printed.
     """
 
     def __init__(self, level: int = logging.NOTSET) -> None:
@@ -133,6 +138,8 @@ class ConsoleLogHandler(logging.Handler):
         self.setFormatter(logging.Formatter("%(message)s"))
 
     def emit(self, record: logging.LogRecord) -> None:
+        if getattr(record, FILE_ONLY, False):
+            return
         try:
             print_tagged(level_for_record(record.levelno), self.format(record), stderr=True)
         except Exception:

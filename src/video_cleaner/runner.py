@@ -74,7 +74,7 @@ from video_cleaner.paths import (
     record_key,
 )
 from video_cleaner.probe import MediaInfo, ProbeError, probe
-from video_cleaner.progress import Progress, Reporter
+from video_cleaner.progress import Progress, Reporter, report_done
 from video_cleaner.quality import VmafError
 from video_cleaner.scratch import (
     MARKER_NAME,
@@ -661,10 +661,13 @@ class _Runner:
             self.counts[outcome.status] += 1
         self.bytes_saved += outcome.bytes_saved
         detail = f" ({outcome.note})" if outcome.note else ""
-        _log.info("%s: %s%s", rec.path, outcome.status.value, detail)
-        self.reporter.file_done(
+        report_done(
+            _log,
+            self.reporter,
             f"{rec.path.name}: {outcome.status.value}{detail}",
             _FINISH_LEVELS.get(outcome.status, Level.INFO),
+            log_text=f"{rec.path}: {outcome.status.value}{detail}",
+            log_level=logging.INFO,
         )
 
     # -- scratch --------------------------------------------------------------------------
