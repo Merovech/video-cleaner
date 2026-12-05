@@ -86,6 +86,8 @@ def result(
     foreign_parts_only: bool = False,
     release: str = "The.Great.Movie.2010.1080p.BluRay",
     download_count: int = 10,
+    ai_translated: bool = False,
+    fps: float = 0.0,
 ) -> SubtitleResult:
     return SubtitleResult(
         file_id=file_id,
@@ -96,6 +98,8 @@ def result(
         hash_match=hash_match,
         hearing_impaired=False,
         foreign_parts_only=foreign_parts_only,
+        ai_translated=ai_translated,
+        fps=fps,
     )
 
 

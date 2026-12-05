@@ -156,6 +156,61 @@ def test_the_same_id_in_both_searches_is_downloaded_once(tmp_path: Path) -> None
     assert out.status is SubtitleStatus.UNAVAILABLE
 
 
+# --- the order candidates are tried in ------------------------------------------------------
+
+
+def test_title_results_are_tried_in_the_order_the_video_s_frame_rate_suggests(
+    tmp_path: Path,
+) -> None:
+    client = FakeClient(  # the test video is 23.976 fps
+        title_results=[result(1, fps=25.0, download_count=999), result(2, fps=23.976)],
+        downloads={2: srt_bytes(tag="two")},
+    )
+    out = online(tmp_path, client, movie_hash=None).resolve()
+    assert out.status is SubtitleStatus.FOUND
+    assert client.download_calls == [2]
+
+
+def test_the_release_that_matches_the_file_name_is_tried_first_without_sending_the_name(
+    tmp_path: Path,
+) -> None:
+    client = FakeClient(
+        title_results=[
+            result(1, release="The.Great.Movie.2010.720p.WEB-DL", download_count=999),
+            result(2, release="The.Great.Movie.2010.1080p.BluRay.x264-GRP"),
+        ],
+        downloads={2: srt_bytes(tag="two")},
+    )
+    case = online(
+        tmp_path, client, movie_hash=None, name="The Great Movie (2010) 1080p BluRay x264-GRP.mkv"
+    )
+    assert case.resolve().status is SubtitleStatus.FOUND
+    assert client.download_calls == [2]
+    assert client.search_calls == [{"moviehash": None, "title": "The Great Movie", "year": 2010}]
+
+
+def test_hash_results_are_ranked_for_the_video_too(tmp_path: Path) -> None:
+    client = FakeClient(
+        hash_results=[
+            result(1, hash_match=True, fps=25.0, download_count=999),
+            result(2, hash_match=True, fps=23.976),
+        ],
+        downloads={2: srt_bytes(tag="two")},
+    )
+    assert online(tmp_path, client).resolve().status is SubtitleStatus.FOUND
+    assert client.download_calls == [2]
+
+
+def test_an_ai_translation_is_tried_only_after_the_human_ones(tmp_path: Path) -> None:
+    client = FakeClient(
+        title_results=[result(1, ai_translated=True, fps=23.976, download_count=999), result(2)],
+        downloads={1: srt_bytes(tag="one"), 2: srt_bytes(tag="two")},
+    )
+    case = online(tmp_path, client, failing(), passthrough(), movie_hash=None)
+    assert case.resolve().status is SubtitleStatus.FOUND
+    assert client.download_calls == [2, 1]
+
+
 # --- rejections and fall-through ------------------------------------------------------------
 
 

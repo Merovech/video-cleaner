@@ -85,6 +85,8 @@ from video_cleaner.subtitles.opensubtitles import (
     ProviderError,
     QuotaExhausted,
     SubtitleResult,
+    VideoTraits,
+    rank_results,
 )
 from video_cleaner.subtitles.quota import format_utc, quota_usable
 from video_cleaner.subtitles.textfmt import NormalisedSubtitle, SubtitleRejected, normalise_subtitle
@@ -522,6 +524,18 @@ class _Resolution:
             return False
         return not (reusable_ids(self.cache_dir, self.key, "opensubtitles") - seen)
 
+    def _ranked(self, results: Sequence[SubtitleResult]) -> list[SubtitleResult]:
+        """*results* in the order to try them for this video (`rank_results`). What is said of
+        the video here is compared locally; none of it goes to the service."""
+        video = self.info.video
+        traits = VideoTraits(
+            fps=video.fps if video else 0.0,
+            file_name=self.rec.path.stem,
+            title=self.target.title,
+            year=self.target.year,
+        )
+        return rank_results(results, traits)
+
     def _candidates(
         self, client: SubtitleClient, seen: set[int]
     ) -> Iterator[tuple[SubtitleResult, bool]]:
@@ -530,16 +544,18 @@ class _Resolution:
         if self.movie_hash is not None and not self._capped(seen):
             digest = self.movie_hash
             _log.info("%s: searching OpenSubtitles by file hash", self.label)
-            for item in self._call(lambda: client.search(moviehash=digest, title=None, year=None)):
+            found = self._call(lambda: client.search(moviehash=digest, title=None, year=None))
+            for item in self._ranked(found):
                 yield item, True
         target = self.target
         if self._capped(seen):
             return  # the downloads are used up: a second search could not be acted on
         if not target.is_episode and normalise_title(target.title):
             _log.info("%s: searching OpenSubtitles by title", self.label)
-            for item in self._call(
+            found = self._call(
                 lambda: client.search(moviehash=None, title=target.title, year=target.year)
-            ):
+            )
+            for item in self._ranked(found):
                 yield item, False
 
     def _drop_reason(self, item: SubtitleResult, from_hash: bool, seen: set[int]) -> str:
