@@ -37,6 +37,7 @@ from video_cleaner.subtitles.opensubtitles import (
     SubtitleResult,
     TransportError,
     TransportTimeout,
+    VideoTraits,
     https_host,
     is_opensubtitles_host,
     rank_results,
@@ -226,17 +227,36 @@ def result(
     fpo: bool = False,
     downloads: int = 0,
     hi: bool = False,
+    ai: bool = False,
+    trusted: bool = False,
+    fps: float = 0.0,
+    release: str = "r",
 ) -> SubtitleResult:
     return SubtitleResult(
         file_id=file_id,
-        release="r",
+        release=release,
         title="t",
         year=None,
         download_count=downloads,
         hash_match=hash_match,
         hearing_impaired=hi,
         foreign_parts_only=fpo,
+        ai_translated=ai,
+        from_trusted=trusted,
+        fps=fps,
     )
+
+
+VIDEO = VideoTraits(
+    fps=24000 / 1001,
+    file_name="The Great Movie (2010) 1080p BluRay x264-GRP",
+    title="The Great Movie",
+    year=2010,
+)
+
+
+def ranked_ids(*results: SubtitleResult, video: VideoTraits | None = VIDEO) -> list[int]:
+    return [r.file_id for r in rank_results(results, video)]
 
 
 def search_ok(data: object | None = None) -> HttpResponse:
@@ -285,6 +305,69 @@ def test_rank_is_stable_and_leaves_its_input_alone() -> None:
     assert [r.file_id for r in rank_results(original)] == [1, 2, 3]
     assert [r.file_id for r in original] == [1, 2, 3]
     assert rank_results([]) == []
+
+
+def test_rank_puts_ai_translations_below_every_human_one() -> None:
+    ai = result(1, ai=True, downloads=999, trusted=True, fps=23.976, release="x.1080p.BluRay")
+    human = result(2, fps=25.0)
+    assert ranked_ids(ai, human) == [2, 1]
+    assert ranked_ids(ai, human, video=None) == [2, 1]
+
+
+def test_rank_keeps_a_hash_match_above_a_better_looking_result() -> None:
+    plain = result(1, hash_match=True, ai=True, fps=25.0)
+    other = result(2, fps=23.976, trusted=True, downloads=999, release="x.1080p.BluRay.x264-GRP")
+    assert ranked_ids(other, plain) == [1, 2]
+
+
+@pytest.mark.parametrize("matching", [23.976, 23.98])
+def test_rank_orders_by_frame_rate_matching_then_unknown_then_different(matching: float) -> None:
+    different = result(1, fps=25.0, downloads=999)
+    unknown = result(2, downloads=99)
+    same = result(3, fps=matching, downloads=1)
+    assert ranked_ids(different, unknown, same) == [3, 2, 1]
+
+
+def test_rank_treats_24_and_23_976_as_different_frame_rates() -> None:
+    assert ranked_ids(result(1, fps=24.0, downloads=999), result(2)) == [2, 1]
+
+
+def test_rank_ignores_frame_rates_when_the_video_s_is_unknown() -> None:
+    unknown_video = VideoTraits()
+    results = (result(1, fps=25.0, downloads=9), result(2, fps=23.976, downloads=1))
+    assert ranked_ids(*results, video=unknown_video) == [1, 2]
+    assert ranked_ids(*results, video=None) == [1, 2]
+
+
+def test_rank_prefers_the_release_that_shares_more_of_the_file_name_s_tags() -> None:
+    none = result(1, downloads=999, trusted=True, release="The.Great.Movie.2010.720p.WEB-DL-OTHER")
+    two = result(2, downloads=50, release="The.Great.Movie.2010.1080p.BluRay.x265-ELSE")
+    four = result(3, downloads=1, release="the great movie 2010 1080P bluray X264 grp")
+    assert ranked_ids(none, two, four) == [3, 2, 1]
+
+
+def test_rank_does_not_count_the_title_the_year_or_single_characters_as_shared_tags() -> None:
+    video = VideoTraits(file_name="The Great Movie (2010) 5.1", title="The Great Movie", year=2010)
+    titled = result(1, downloads=1, release="The.Great.Movie.2010.DDP5.1")
+    popular = result(2, downloads=9, release="Other")
+    assert ranked_ids(titled, popular, video=video) == [2, 1]
+
+
+def test_rank_puts_a_different_frame_rate_below_a_release_tag_overlap() -> None:
+    tagged = result(1, fps=25.0, release="x.1080p.BluRay.x264-GRP")
+    assert ranked_ids(tagged, result(2)) == [2, 1]
+
+
+def test_rank_puts_a_release_tag_overlap_above_a_matching_frame_rate() -> None:
+    matching = result(1, fps=23.976, downloads=999)
+    assert ranked_ids(matching, result(2, release="x.BluRay")) == [2, 1]
+
+
+def test_rank_prefers_a_trusted_uploader_over_download_count_but_not_over_the_release() -> None:
+    popular = result(1, downloads=999)
+    trusted = result(2, trusted=True)
+    assert ranked_ids(popular, trusted) == [2, 1]
+    assert ranked_ids(trusted, result(3, release="x.BluRay")) == [3, 2]
 
 
 # --- host rule --------------------------------------------------------------------------------
@@ -352,12 +435,42 @@ def test_search_maps_the_fields_and_survives_null_ones() -> None:
         hash_match=False,
         hearing_impaired=False,
         foreign_parts_only=False,
+        ai_translated=False,
+        from_trusted=False,
+        fps=23.976,
     )
     nulls = by_id[5000005]
     assert nulls.year is None
     assert nulls.title == "Fake Movie"  # from movie_name, the title being null
     assert nulls.hearing_impaired
     assert by_id[5000004].foreign_parts_only
+    assert nulls.fps == 0.0
+    assert not nulls.ai_translated and not nulls.from_trusted
+
+
+def test_search_reads_the_translation_and_trust_flags_and_the_frame_rate() -> None:
+    data = [item(1, ai_translated=True, from_trusted=True, fps=25)]
+    h = Harness(fx("login_ok.json"), search_ok(data))
+    (found,) = h.client.search(moviehash=HASH, title=None, year=None)
+    assert found.ai_translated and found.from_trusted
+    assert found.fps == 25.0 and isinstance(found.fps, float)
+
+
+@pytest.mark.parametrize("fps", [None, "23.976", True, 0, -25, 100_000, 10**400, [25]])
+def test_search_treats_an_unusable_frame_rate_as_unknown(fps: object) -> None:
+    h = Harness(fx("login_ok.json"), search_ok([item(1, fps=fps)]))
+    (found,) = h.client.search(moviehash=HASH, title=None, year=None)
+    assert found.fps == 0.0
+
+
+def test_search_drops_machine_translations_even_when_the_server_sends_them() -> None:
+    data = [
+        item(1, machine_translated=True, moviehash_match=True),
+        item(2, machine_translated=False),
+        item(3, ai_translated=True),
+    ]
+    h = Harness(fx("login_ok.json"), search_ok(data))
+    assert [r.file_id for r in h.client.search(moviehash=HASH, title=None, year=None)] == [2, 3]
 
 
 def test_search_asks_only_for_english_with_sorted_lowercase_parameters() -> None:
