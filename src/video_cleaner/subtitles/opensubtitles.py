@@ -47,6 +47,7 @@ from video_cleaner.credentials import OpenSubtitlesCredentials as OpenSubtitlesC
 from video_cleaner.logging_setup import printable, register_secrets
 from video_cleaner.progress import Reporter
 from video_cleaner.subtitles.models import QuotaInfo
+from video_cleaner.subtitles.names import normalise_title
 from video_cleaner.tools import heartbeat
 
 _log = logging.getLogger("video_cleaner.subtitles.opensubtitles")
@@ -95,6 +96,10 @@ MAX_TEXT_CHARS = 300
 MAX_ITEMS = 500
 MAX_COUNT = 10**12
 MAX_FILE_ID = 2**53
+MAX_FPS = 1000.0
+# A listed frame rate is this close to the video's when it is the same one written shorter
+# (23.98 for 24000/1001); 24 and 23.976 are further apart than this.
+FPS_MATCH_TOLERANCE = 0.01
 _READ_CHUNK = 64 * 1024
 
 _TOKEN = re.compile(rf"[A-Za-z0-9._~+/=-]{{1,{MAX_TOKEN_CHARS}}}")
@@ -381,22 +386,58 @@ class SubtitleResult:
     hash_match: bool
     hearing_impaired: bool
     foreign_parts_only: bool
+    ai_translated: bool = False
+    from_trusted: bool = False
+    fps: float = 0.0  # 0 when the service does not say
 
 
-def rank_results(results: Sequence[SubtitleResult]) -> list[SubtitleResult]:
-    """Best first: hash match, then not foreign-parts-only, then most downloaded, then not SDH.
+@dataclass(frozen=True)
+class VideoTraits:
+    """What the ranking knows about the video a subtitle is wanted for. It is only compared with
+    the results here and never sent. *fps* 0 means unknown; *file_name* has no extension."""
 
+    fps: float = 0.0
+    file_name: str = ""
+    title: str = ""
+    year: int | None = None
+
+
+def rank_results(
+    results: Sequence[SubtitleResult], video: VideoTraits | None = None
+) -> list[SubtitleResult]:
+    """Best first, by these in turn: hash match; not foreign-parts-only; not AI translated; not
+    listed with a frame rate other than the video's; the more release tags (source, resolution,
+    group...) shared with the file name; listed with the video's frame rate; from a trusted
+    uploader; most downloaded; not SDH.
+
+    Without *video*, or where it says nothing, the frame rate and the tags make no difference.
     Stable: results that tie keep the order they came in.
     """
-    return sorted(
-        results,
-        key=lambda r: (
+    video = video or VideoTraits()
+    # Every result shares the title and the year with the file name, so they tell nothing.
+    wanted = _release_tags(video.file_name) - _release_tags(video.title) - {str(video.year)}
+
+    def key(r: SubtitleResult) -> tuple[bool | int, ...]:
+        rates_known = video.fps > 0 and r.fps > 0
+        same_rate = rates_known and abs(r.fps - video.fps) <= FPS_MATCH_TOLERANCE
+        return (
             not r.hash_match,
             r.foreign_parts_only,
+            r.ai_translated,
+            rates_known and not same_rate,
+            -len(wanted & _release_tags(r.release)),
+            not same_rate,
+            not r.from_trusted,
             -r.download_count,
             r.hearing_impaired,
-        ),
-    )
+        )
+
+    return sorted(results, key=key)
+
+
+def _release_tags(name: str) -> set[str]:
+    """The words of a release or file name, single characters ("5.1", "H.264") left out."""
+    return {word for word in normalise_title(name).split() if len(word) > 1}
 
 
 # --- defensive parsing -----------------------------------------------------------------------
@@ -423,6 +464,13 @@ def _int(value: object, low: int, high: int) -> int | None:
     return value
 
 
+def _frame_rate(value: object) -> float:
+    """*value* when it is a usable frame rate, else 0 (unknown, as the service also writes it)."""
+    if isinstance(value, bool) or not isinstance(value, int | float) or not 0 < value <= MAX_FPS:
+        return 0.0
+    return float(value)
+
+
 def _clean(value: object, limit: int = MAX_TEXT_CHARS) -> str:
     """Printable characters only (no escape sequences or bidi controls), at most *limit* long."""
     return printable(value, limit, escape=False) if isinstance(value, str) else ""
@@ -433,8 +481,8 @@ def _flag(attributes: Mapping[str, object], name: str) -> bool:
 
 
 def _parse_item(item: object, language: str) -> SubtitleResult | Literal[False] | None:
-    """A result, None when it is well formed but unusable (not in *language*, no single file),
-    or False when it is malformed."""
+    """A result, None when it is well formed but unusable (not in *language*, a machine
+    translation, no single file), or False when it is malformed."""
     if not isinstance(item, dict):
         return False
     attributes = item.get("attributes")
@@ -445,6 +493,8 @@ def _parse_item(item: object, language: str) -> SubtitleResult | Literal[False] 
     if not isinstance(found_language, str) or not isinstance(files, list):
         return False
     if found_language.lower() != language.lower():
+        return None
+    if _flag(attributes, "machine_translated"):  # the server leaves these out unless asked
         return None
     if not files:
         return None
@@ -467,6 +517,9 @@ def _parse_item(item: object, language: str) -> SubtitleResult | Literal[False] 
         hash_match=_flag(attributes, "moviehash_match"),
         hearing_impaired=_flag(attributes, "hearing_impaired"),
         foreign_parts_only=_flag(attributes, "foreign_parts_only"),
+        ai_translated=_flag(attributes, "ai_translated"),
+        from_trusted=_flag(attributes, "from_trusted"),
+        fps=_frame_rate(attributes.get("fps")),
     )
 
 
@@ -589,6 +642,8 @@ class OpenSubtitlesClient:
             raise ValueError("moviehash must be 16 lower-case hex digits")
         if moviehash is None and title is None:
             raise ValueError("a search needs a moviehash or a title")
+        # machine_translated and ai_translated are left at the server's defaults ("exclude" and
+        # "include"), which are what is wanted: the API asks clients not to send defaults.
         params = {"languages": self._endpoint.language.lower()}
         if moviehash is not None:
             params["moviehash"] = moviehash

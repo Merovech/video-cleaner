@@ -242,11 +242,28 @@ candidate that passes the checks below:
 2. **Your local folders** (`local_subtitle_dirs`, below).
 3. **OpenSubtitles**, with the stored credentials: first a search by the video's movie hash (a hit
    says the subtitle was made for this very file), and only when that gives nothing usable a
-   search by title and year. A result is skipped without a download when it is marked foreign
-   parts only, was tried before, or (unless it is a hash match) does not match the file's title
-   and year. A file whose name
-   reads as a TV episode is searched by hash only. A multi-part film is not looked up at all (see
-   `unclear`).
+   search by title and year. Machine translations are left out. A result is skipped without a
+   download when it is marked foreign parts only, was tried before, or (unless it is a hash match)
+   does not match the file's title and year. A file whose name reads as a TV episode is searched
+   by hash only. A multi-part film is not looked up at all (see `unclear`).
+
+   The results of each search are tried in this order (each rule only settles what the ones above
+   leave tied), so that fewer downloads are spent on subtitles that will be rejected:
+
+   1. hash matches;
+   2. human translations before AI translations;
+   3. not listed with a frame rate other than the video's (a result that lists none counts as not
+      different);
+   4. the release name that shares more tags with the video's file name (source, resolution,
+      codec, group and the like; the title and year do not count);
+   5. listed with the video's frame rate;
+   6. from a trusted uploader;
+   7. most downloaded;
+   8. not marked hearing impaired.
+
+   The frame rate and file name are compared on your machine: the search sends the movie hash, or
+   the title and year, and the language, never the file name. A file named only `Title (2010).mkv`
+   has no tags, so rule 4 changes nothing for it.
 
 Every candidate, wherever it comes from, goes through the same checks: it must be plain-text
 subtitles (SRT, WebVTT or ASS/SSA, recognised by content), at most `subtitle_max_bytes` and at
