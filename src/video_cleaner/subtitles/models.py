@@ -4,6 +4,25 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
+
+import numpy as np
+import numpy.typing as npt
+
+
+class AudioSource(StrEnum):
+    """What of a film's audio the speech detector listened to."""
+
+    CENTRE = "centre"  # the front centre channel: the dialogue
+    DOWNMIX = "downmix"  # every channel mixed to one
+
+
+@dataclass(frozen=True)
+class SpeechData:
+    """Where there is speech in a film: 100 values a second, true while someone is speaking."""
+
+    speech: npt.NDArray[np.bool_]
+    source: AudioSource
 
 
 @dataclass(frozen=True)

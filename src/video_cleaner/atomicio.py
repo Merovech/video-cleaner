@@ -1,6 +1,6 @@
 """Write a file so readers only ever see the old content or the complete new content.
 
-The text goes to a temporary file beside the target (same folder, so the final move is a
+The content goes to a temporary file beside the target (same folder, so the final move is a
 rename on one volume) and is moved over the target with `os.replace`. On any failure the
 temporary file is removed, the previous file stays as it was, and the error propagates
 unchanged: callers turn it into their own error (or, like the survey, retry another name when
@@ -29,11 +29,16 @@ def write_text_atomic(
     the codec error handler: ``"backslashreplace"`` keeps file names with undecodable bytes
     writable; the default ``"strict"`` raises `UnicodeEncodeError` instead.
     """
+    write_bytes_atomic(path, text.encode("utf-8", errors), fsync=fsync)
+
+
+def write_bytes_atomic(path: Path, data: bytes, *, fsync: bool = False) -> None:
+    """Write *data* to *path*, atomically; the folder and *fsync* as in `write_text_atomic`."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", errors=errors, newline="") as fh:
-            fh.write(text)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
             if fsync:
                 fh.flush()
                 os.fsync(fh.fileno())

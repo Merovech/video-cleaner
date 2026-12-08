@@ -14,6 +14,7 @@ Nothing here raises for a tool that fails, times out or writes rubbish: that is 
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
@@ -22,7 +23,7 @@ import shutil
 import subprocess  # nosec B404
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -328,8 +329,23 @@ def _command(media: Path, staged_in: Path, staged_out: Path, settings: Settings)
     ]
 
 
-def _read_log(path: Path, fallback: str) -> str:
-    """The whole stderr log ffsubsync wrote (up to a cap), or *fallback* if there is none."""
+@contextlib.contextmanager
+def work_folder(parent: Path) -> Iterator[Path]:
+    """A new work folder in *parent* (which must exist) for the files of one tool run.
+
+    It holds `ALIGN_MARKER`, so one a killed run left behind is swept later, and it is removed
+    with everything in it when the block ends or raises.
+    """
+    work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX, dir=parent))
+    try:
+        (work / ALIGN_MARKER).write_text("video-cleaner align work folder", encoding="utf-8")
+        yield work
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def read_log(path: Path, fallback: str) -> str:
+    """The whole stderr log a tool wrote (up to a cap), or *fallback* if there is none."""
     try:
         with path.open("rb") as handle:
             return handle.read(_LOG_READ_CAP_BYTES).decode("utf-8", errors="replace")
@@ -337,8 +353,8 @@ def _read_log(path: Path, fallback: str) -> str:
         return fallback
 
 
-def _log_excerpt(label: str, text: str) -> None:
-    """Log the last lines of ffsubsync's output (redacted, each capped) at WARNING.
+def log_excerpt(log: logging.Logger, label: str, program: str, text: str) -> None:
+    """Log the last lines of *program*'s output (redacted, each capped) at WARNING.
 
     The work folder and the log in it are removed when the run ends, so this is the only place
     the cause (a traceback, a missing module) is kept.
@@ -346,7 +362,7 @@ def _log_excerpt(label: str, text: str) -> None:
     lines = [line.rstrip() for line in normalise_newlines(text).split("\n") if line.strip()]
     kept = [printable(line, _EXCERPT_LINE_CHARS) for line in lines[-_EXCERPT_LINES:]]
     if kept:
-        _log.warning("%s: the end of ffsubsync's output:\n%s", label, "\n".join(kept))
+        log.warning("%s: the end of %s's output:\n%s", label, program, "\n".join(kept))
 
 
 def _failure_reason(text: str, what: str) -> str:
@@ -403,21 +419,21 @@ def _run(
             check=True,
         )
     except ToolFailed as exc:
-        text = _read_log(log_path, "")
+        text = read_log(log_path, "")
         _log.warning("%s: ffsubsync exited with code %d", label, exc.returncode)
-        _log_excerpt(label, text)
+        log_excerpt(_log, label, "ffsubsync", text)
         return None, text, _failure_reason(text, f"ffsubsync exited with code {exc.returncode}")
     except ToolTimedOut as exc:
-        text = _read_log(log_path, "")
+        text = read_log(log_path, "")
         _log.warning("%s: %s", label, exc)
-        _log_excerpt(label, text)
+        log_excerpt(_log, label, "ffsubsync", text)
         return None, text, f"ffsubsync timed out after {exc.timeout_s:g} s"
     except ToolOutputError as exc:
-        text = _read_log(log_path, "")
+        text = read_log(log_path, "")
         _log.warning("%s: %s", label, exc)
-        _log_excerpt(label, text)
+        log_excerpt(_log, label, "ffsubsync", text)
         return None, text, "ffsubsync output could not be read"
-    return result, _read_log(log_path, result.stderr_tail), ""
+    return result, read_log(log_path, result.stderr_tail), ""
 
 
 def align_subtitle(
@@ -444,9 +460,7 @@ def align_subtitle(
             ok=True, reason="matched this file by hash; no alignment needed", output=subtitle
         )
     out.parent.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX, dir=out.parent))
-    try:
-        (work / ALIGN_MARKER).write_text("video-cleaner align work folder", encoding="utf-8")
+    with work_folder(out.parent) as work:
         shutil.copyfile(subtitle, work / _STAGED_INPUT)
         result, text, why = _run(tools, media, work, media.name, settings, reporter, timeout_s)
         if result is None:
@@ -454,14 +468,14 @@ def align_subtitle(
         label = f"align subtitle to {printable(media.name, _LABEL_CHARS)}"
         if result.returncode != 0:
             _log.warning("%s: ffsubsync exited with code %d", label, result.returncode)
-            _log_excerpt(label, text)
+            log_excerpt(_log, label, "ffsubsync", text)
             return AlignResult(
                 ok=False,
                 reason=_failure_reason(text, f"ffsubsync exited with code {result.returncode}"),
             )
         if _TRACEBACK_MARK in text:
             _log.warning("%s: ffsubsync reported an error", label)
-            _log_excerpt(label, text)
+            log_excerpt(_log, label, "ffsubsync", text)
             return AlignResult(
                 ok=False, reason=_failure_reason(text, "ffsubsync reported an error")
             )
@@ -477,5 +491,3 @@ def align_subtitle(
             return AlignResult(False, problem, offset_s, scale, score)
         write_text_atomic(out, srt)
         return AlignResult(True, reason, offset_s, scale, score, out)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
