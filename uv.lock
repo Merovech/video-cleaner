@@ -1367,6 +1367,8 @@ dependencies = [
     { name = "ffsubsync" },
     { name = "guessit" },
     { name = "keyring" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "rich" },
     { name = "typer" },
 ]
@@ -1387,6 +1389,7 @@ requires-dist = [
     { name = "ffsubsync", specifier = ">=0.5.1" },
     { name = "guessit", specifier = ">=4.4.0" },
     { name = "keyring", specifier = ">=25.7.0" },
+    { name = "numpy", specifier = ">=2.0" },
     { name = "rich", specifier = ">=13.7" },
     { name = "typer", specifier = ">=0.12" },
 ]

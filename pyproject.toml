@@ -16,6 +16,7 @@ dependencies = [
     "keyring>=25.7.0",
     "ffsubsync>=0.5.1",
     "guessit>=4.4.0",
+    "numpy>=2.0",
 ]
 
 [project.scripts]
