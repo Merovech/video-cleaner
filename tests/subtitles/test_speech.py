@@ -22,6 +22,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
+from helpers import call_beside_a_fifo
 from media import RecordingReporter
 from video_cleaner.config import Settings
 from video_cleaner.probe import AudioStream, MediaInfo, probe
@@ -220,6 +221,7 @@ def test_the_constants() -> None:
     assert speech.DETECT_TIMEOUT_S == 1800.0
     assert speech.SPEECH_VERSION == 1
     assert speech.MAX_CACHE_BYTES == 4_000_000
+    assert speech.MAX_FILM_S == 12 * 3600
 
 
 def test_the_detector_is_started_with_this_interpreter() -> None:
@@ -258,6 +260,7 @@ def test_centre_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "-af", CENTRE_CHAIN,
         "-ar", "16000",
         "-c:a", "pcm_s16le",
+        "-t", "107.000",
         wav,
     ]  # fmt: skip
     assert wav.endswith(".wav")
@@ -499,6 +502,34 @@ def test_missing_ffmpeg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: s
         film.get()
 
 
+# --- the claimed duration --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("duration_s", [12 * 3600 + 1, 1e12])
+def test_a_claimed_duration_over_the_limit_cannot_be_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, duration_s: float
+) -> None:
+    # A damaged or crafted header: were room asked for it, the full drive would stop the job.
+    film = Film(tmp_path)
+    film.info = replace(film.info, duration_s=duration_s)
+    fake = patch_run(monkeypatch, FakeTools())
+    free_space(monkeypatch, lambda: 0)
+    with pytest.raises(SpeechUnusable, match="12-hour limit"):
+        film.get()
+    assert fake.reads == [] and fake.detections == []
+    assert film.cache_folder() == []
+
+
+def test_a_duration_of_exactly_the_limit_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    film = Film(tmp_path)
+    film.info = replace(film.info, duration_s=12 * 3600.0)
+    patch_run(monkeypatch, FakeTools(talk(0.2, 12 * 3600 * 100)))
+    free_space(monkeypatch, lambda: 10**13)
+    assert film.get().source is AudioSource.CENTRE
+
+
 # --- the room on the cache drive -----------------------------------------------------------
 
 
@@ -588,6 +619,57 @@ def test_a_cached_result_needs_no_audio_and_no_room(
     save_speech(film.cache_file, SpeechData(talk(0.2), AudioSource.DOWNMIX))
     free_space(monkeypatch, lambda: 0)
     assert film.get().source is AudioSource.DOWNMIX
+
+
+@pytest.mark.parametrize(
+    "stale",
+    [talk(0.2, 9_799), talk(0.009), talk(0.0, 0)],
+    ids=["too-short", "too-little-speech", "empty"],
+)
+def test_cached_data_that_is_not_usable_for_the_film_is_read_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: npt.NDArray[np.bool_]
+) -> None:
+    film = Film(tmp_path)
+    save_speech(film.cache_file, SpeechData(stale, AudioSource.CENTRE))
+    fake = patch_run(monkeypatch, FakeTools(talk(0.2)))
+    assert np.array_equal(film.get().speech, talk(0.2))
+    assert len(fake.reads) == 1
+    saved = load_speech(film.cache_file)
+    assert saved is not None and np.array_equal(saved.speech, talk(0.2))
+
+
+@pytest.mark.parametrize(
+    "cached", [talk(0.2, 9_800), talk(0.01)], ids=["98%-coverage", "1%-speech"]
+)
+def test_cached_data_at_the_limit_of_usable_is_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: npt.NDArray[np.bool_]
+) -> None:
+    film = Film(tmp_path)
+    save_speech(film.cache_file, SpeechData(cached, AudioSource.CENTRE))
+    fake = patch_run(monkeypatch, FakeTools())
+    assert np.array_equal(film.get().speech, cached)
+    assert fake.reads == []
+
+
+def test_the_cache_is_only_read_from_a_regular_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "x-speech.npz"
+    path.write_bytes(npz())
+    asked: list[bool] = []
+
+    def reader(path: Path, max_bytes: int, *, regular_only: bool = False) -> bytes | None:
+        asked.append(regular_only)
+        return path.read_bytes()
+
+    monkeypatch.setattr(speech, "read_bytes_capped", reader)
+    assert load_speech(path) is not None
+    assert asked == [True]
+
+
+def test_a_fifo_in_place_of_the_cache_file_is_none(tmp_path: Path) -> None:
+    path = tmp_path / "x-speech.npz"
+    assert call_beside_a_fifo(path, lambda: load_speech(path)) is None
 
 
 def test_the_cache_holds_packed_bits(tmp_path: Path) -> None:
@@ -807,9 +889,11 @@ def real_ffmpeg_read(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     inputs: Sequence[str],
+    tamper: Callable[[Path], None] | None = None,
 ) -> tuple[SpeechData, Path, str]:
     """Generate a file with *inputs*, run `get_speech` on it with the real ffmpeg and a fake
     detector, and give back the result, the WAV the detector was handed and what ffmpeg printed.
+    *tamper* may change the generated file before it is probed.
     """
     tools = locate_tools()
     media = tmp_path / "library" / "clip.mkv"
@@ -820,6 +904,8 @@ def real_ffmpeg_read(
         label="generate",
         reporter=reporter,
     )
+    if tamper is not None:
+        tamper(media)
     info = probe(media, tools, reporter)
     aside = tmp_path / "heard.wav"
     printed: list[str] = []
@@ -899,6 +985,34 @@ def test_the_centre_channel_is_read_as_plain_pcm(
     assert len(samples) / 16_000 == pytest.approx(6.0, abs=0.1)
     assert loudness(samples, 0.5, 2.5) > 0.2
     assert loudness(samples, 3.5, 5.5) < 0.01
+
+
+def claim_ten_seconds(media: Path) -> None:
+    """Overwrite the duration in the header of the Matroska file *media*."""
+    data = bytearray(media.read_bytes())
+    at = data.index(b"\x44\x89\x88") + 3  # the Duration element: its id, then 8 bytes
+    data[at : at + 8] = struct.pack(">d", 10_000.0)  # in milliseconds
+    media.write_bytes(bytes(data))
+
+
+@pytest.mark.integration
+def test_a_timestamp_jump_cannot_make_the_wav_outgrow_the_claimed_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 10 s of audio with a 600 s jump half way, which `aresample` fills with silence, in a file
+    # that says it is 10 s long: the room check budgets for those 10 s.
+    data, heard, _ = real_ffmpeg_read(
+        tmp_path,
+        monkeypatch,
+        [
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10",
+            "-af", "asetpts='if(gte(T,5),PTS+600/TB,PTS)'",
+            "-ac", "2", "-c:a", "ac3",
+        ],
+        tamper=claim_ten_seconds,
+    )  # fmt: skip
+    assert len(data.speech) == 1_000  # ten seconds were claimed
+    assert len(read_wav(heard)) / 16_000 == pytest.approx(10 * 1.02 + 5, abs=0.1)
 
 
 # --- the start-up probe of the detector ----------------------------------------------------------

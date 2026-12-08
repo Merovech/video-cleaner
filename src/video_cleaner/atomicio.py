@@ -17,6 +17,7 @@ import stat
 import tempfile
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import IO
 
 
 def write_text_atomic(
@@ -60,15 +61,25 @@ def read_bytes_capped(path: Path, max_bytes: int, *, regular_only: bool = False)
     With *regular_only* the file that was opened must be a regular file and the very one the path
     names now, not a link: a path found by a folder listing may have been swapped for a link to
     another file since, and opening it follows links. A file that fails the check raises
-    `OSError`; nothing of it is read.
+    `OSError`; nothing of it is read. A FIFO fails it at once, without waiting for a writer.
     """
     if max_bytes < 1:
         raise ValueError("max_bytes must be at least 1")
-    with path.open("rb") as handle:
+    with _open_to_read(path, at_once=regular_only) as handle:
         if regular_only:
             _require_regular(handle.fileno(), path)
         data = handle.read(max_bytes + 1)
     return data if len(data) <= max_bytes else None
+
+
+def _open_to_read(path: Path, *, at_once: bool) -> IO[bytes]:
+    """Open *path* for reading; with *at_once*, a FIFO is not waited on for a writer."""
+    return open(path, "rb", opener=_open_nonblocking) if at_once else path.open("rb")
+
+
+def _open_nonblocking(name: str, flags: int) -> int:
+    # Windows has no such flag, and no FIFOs among its files.
+    return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
 
 
 def _require_regular(fd: int, path: Path) -> None:

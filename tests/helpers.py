@@ -3,11 +3,16 @@ no tools)."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import os
+import sys
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TypeVar
 
 import numpy as np
 import numpy.typing as npt
+import pytest
 
 from video_cleaner.config import Settings
 from video_cleaner.probe import MediaInfo, VideoStream
@@ -15,6 +20,22 @@ from video_cleaner.state import State
 from video_cleaner.subtitles.textfmt import Cue
 
 MTIME = 1_700_000_000.0
+
+T = TypeVar("T")
+
+
+def call_beside_a_fifo(path: Path, call: Callable[[], T]) -> T:
+    """Make a FIFO at *path* and give the result of *call*, which must not wait for a writer."""
+    if sys.platform == "win32":
+        pytest.skip("no FIFOs on Windows")
+    os.mkfifo(path)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(call)
+        try:
+            return future.result(timeout=5)
+        except TimeoutError:
+            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))  # lets the stuck reader go
+            raise AssertionError("the call waited on the FIFO") from None
 
 
 def synthetic_speech(seed: int = 7, seconds: int = 600) -> tuple[npt.NDArray[np.bool_], list[Cue]]:

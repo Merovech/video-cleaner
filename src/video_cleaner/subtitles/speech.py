@@ -4,11 +4,15 @@ ffmpeg writes the first audio stream (the front centre channel when there is one
 dialogue is) to a 16 kHz mono WAV, and the detector (`vad_worker`, a process of its own) listens
 to it. A usable result is kept in the subtitle cache, so a film's audio is read once.
 
+The film and the cache file are untrusted: what ffprobe says the duration is bounds both the room
+asked for and the WAV written, and cached data must pass the same rule as fresh data.
+
 The video is only read; the WAV goes to a work folder beside the cache file and is removed.
 Two failures are kept apart. `SpeechUnusable` says this film cannot be checked, ever: it has no
-audio, or a read without a single complaint gave too little. `SpeechFailed` says reading or
-detecting went wrong this time. A full or unwritable cache drive is neither, but an `OSError`,
-and a missing program raises `ToolNotFound`, like everywhere else.
+audio, claims to be longer than `MAX_FILM_S`, or a read without a single complaint gave too
+little. `SpeechFailed` says reading or detecting went wrong this time. A full or unwritable cache
+drive is neither, but an `OSError`, and a missing program raises `ToolNotFound`, like everywhere
+else.
 """
 
 from __future__ import annotations
@@ -63,6 +67,12 @@ MIN_SPEECH_SHARE = 0.01
 #: The size of one second of the WAV, and the room to spare beyond a film's worth of it.
 BYTES_PER_S = 32_000
 SPACE_MARGIN_BYTES = 200_000_000
+#: A file that claims to be longer is damaged or crafted: no room is asked for it.
+MAX_FILM_S = 12 * 3600
+#: The WAV is cut off at this share of the claimed duration plus these seconds, because a jump in
+#: the timestamps is filled with silence, however long it is.
+WAV_LIMIT_SHARE = 1.02
+WAV_LIMIT_EXTRA_S = 5.0
 #: The read may go over the network and takes the whole file: it gets an hour, or as long as
 #: the file takes at `MIN_READ_BYTES_PER_S` when that is longer.
 READ_TIMEOUT_S = 3600.0
@@ -232,7 +242,8 @@ def _parse_speech(raw: bytes) -> SpeechData | None:
 def load_speech(path: Path) -> SpeechData | None:
     """The speech data in the cache file *path*, or None if there is none that can be used."""
     try:
-        raw = read_bytes_capped(path, MAX_CACHE_BYTES)
+        # A FIFO or a link put there would otherwise be waited on or followed.
+        raw = read_bytes_capped(path, MAX_CACHE_BYTES, regular_only=True)
         return None if raw is None else _parse_speech(raw)
     # Whatever is wrong with the file, the audio is read again. `zipfile` and numpy's header
     # parser raise many kinds of error for damaged bytes (`TokenError` and `TypeError` among them).
@@ -281,6 +292,8 @@ def _read_audio(
             # What the detector takes: 16 kHz, 16-bit (the filters made it mono).
             ("-ar", "16000"),
             ("-c:a", "pcm_s16le"),
+            # Never much more audio than the room check budgeted for.
+            ("-t", f"{info.duration_s * WAV_LIMIT_SHARE + WAV_LIMIT_EXTRA_S:.3f}"),
             (str(wav),),
         ),
     ]
@@ -392,13 +405,17 @@ def get_speech(
 ) -> SpeechData:
     """The speech data of the film *info*: from *cache_file*, or made now and saved there.
 
-    The video is only read. Raises `SpeechUnusable` when the film cannot be checked,
-    `SpeechFailed` when reading or detecting failed, `OSError` when the cache folder cannot be
-    written or lacks room for the WAV, and `ToolNotFound` when ffmpeg is missing. Nothing is
-    saved when it raises.
+    Cached data that is not usable for this film is made again. The video is only read. Raises
+    `SpeechUnusable` when the film cannot be checked, `SpeechFailed` when reading or detecting
+    failed, `OSError` when the cache folder cannot be written or lacks room for the WAV, and
+    `ToolNotFound` when ffmpeg is missing. Nothing is saved when it raises.
     """
+    if info.duration_s > MAX_FILM_S:
+        raise SpeechUnusable(
+            f"the video claims a duration over the {MAX_FILM_S // 3600}-hour limit"
+        )
     cached = load_speech(cache_file)
-    if cached is not None:
+    if cached is not None and not _shortfall(info, cached):
         return cached
     if not info.audio:
         raise SpeechUnusable("the video has no audio stream")

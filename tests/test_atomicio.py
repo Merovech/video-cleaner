@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from helpers import call_beside_a_fifo
 from video_cleaner.atomicio import (
     csv_cell,
     csv_cell_value,
@@ -194,6 +195,13 @@ def test_read_bytes_capped_refuses_a_cap_below_one(tmp_path: Path, max_bytes: in
 def test_read_bytes_capped_propagates_os_errors(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         read_bytes_capped(tmp_path / "missing.bin", 5)
+
+
+def test_read_bytes_capped_refuses_a_fifo_without_waiting_for_a_writer(tmp_path: Path) -> None:
+    path = tmp_path / "f.bin"
+
+    with pytest.raises(OSError, match="regular file"):
+        call_beside_a_fifo(path, lambda: read_bytes_capped(path, 5, regular_only=True))
 
 
 def test_read_bytes_capped_never_asks_for_more_than_one_byte_past_the_cap(
