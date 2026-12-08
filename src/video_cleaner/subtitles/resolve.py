@@ -3,11 +3,13 @@
 `resolve_subtitle` takes a file's `SubtitleRecord` and returns the new one; it does not touch
 the state database (the caller stores the record). Every candidate, wherever it comes from,
 goes through the same gauntlet: it is normalised to plain cues, its text must look English,
-it is aligned to the video's audio (skipped only for a hash match, which says the subtitle was
-made for this very file), and the result is read back and checked again (still English, at
-least 95% of the cues, not longer than the video can hold). The text that is cached is always
-our own normalised SRT of the accepted result, never a file as it was downloaded or as
-ffsubsync wrote it. A wrong subtitle is worse than none, so every doubt is a rejection.
+it is aligned to the film's speech data and its timing checked against it (a hash match too: it
+says what the subtitle was uploaded for, not that its timing is right), and the result is read
+back and checked again (still English, at least 95% of the cues, not longer than the video can
+hold). The speech data is obtained once, when the first candidate gets that far. The text that
+is cached is always our own normalised SRT of the accepted result, never a file as it was
+downloaded or as ffsubsync wrote it. A wrong subtitle is worse than none, so every doubt is a
+rejection.
 
 OpenSubtitles downloads are the scarce thing (the allowance is counted on the download
 request), so an online candidate is handled in a quota-safe order: a finished cache file or the
@@ -18,10 +20,10 @@ a command line or a log unescaped: cache names are built from a hash and a numbe
 A download is spent once per file and never twice: the ids that were downloaded and rejected are
 remembered, and `subtitle_candidates_per_file` bounds the downloads of the file in total, across
 calls (the record's `attempts` counts them). A download kept on disk is reused for free: a
-candidate rejected for a reason a setting can undo (the alignment score, the length, the cue
-count) keeps its normalised download, so that after `subs retry` and a looser setting it is
-checked again without another request; one rejected for its content (not English, not a
-subtitle) does not. Adopting a kept download or a finished cache file never counts.
+candidate rejected for a reason a setting can undo (the alignment limits and timing check, the
+length, the cue count) keeps its normalised download, so that after `subs retry` and a looser
+setting it is checked again without another request; one rejected for its content (not English,
+not a subtitle) does not. Adopting a kept download or a finished cache file never counts.
 
 Failure surface of `resolve_subtitle`:
 
@@ -33,7 +35,9 @@ Failure surface of `resolve_subtitle`:
   download cannot be kept), or any disk error after a download (the aligner's folder, its
   output, the result): nothing more may be downloaded, the download stays on disk and its id is
   not blamed.
-- `ToolNotFound` from the aligner.
+- `ToolNotFound` from the aligner or the reading of the speech data.
+- `SpeechFailed` or `SpeechUnusable` (`subtitles.speech`): there is no speech data to check
+  against.
 - `ValueError` for a bad argument or a cache folder that overlaps the library (bugs).
 
 A problem with the candidate itself (a rejected file, a sidecar that cannot be read) is a
@@ -69,6 +73,7 @@ from video_cleaner.subtitles.cache import (
     prune_kept_downloads,
     reusable_ids,
     sidecar_candidates,
+    speech_cache_path,
     sweep_align_workdirs,
 )
 from video_cleaner.subtitles.language import looks_english
@@ -77,7 +82,7 @@ from video_cleaner.subtitles.local import (
     match_local,
     title_year_confidence,
 )
-from video_cleaner.subtitles.models import QuotaInfo
+from video_cleaner.subtitles.models import QuotaInfo, SpeechData
 from video_cleaner.subtitles.names import TitleYear, normalise_title, parse_library_name
 from video_cleaner.subtitles.opensubtitles import (
     AuthError,
@@ -89,6 +94,7 @@ from video_cleaner.subtitles.opensubtitles import (
     rank_results,
 )
 from video_cleaner.subtitles.quota import format_utc, quota_usable
+from video_cleaner.subtitles.speech import get_speech
 from video_cleaner.subtitles.textfmt import NormalisedSubtitle, SubtitleRejected, normalise_subtitle
 from video_cleaner.tools import Tools
 
@@ -114,7 +120,7 @@ _MAX_FILE_ID = 2**63 - 1
 #: An aligned subtitle must keep at least this share of the cues it was given.
 MIN_CUES_KEPT_PERCENT = 95
 #: A subtitle may end this much (factor, plus seconds) after the video does, for credits and
-#: for a cut that differs a little; a hash match on the wrong cut is caught by this alone.
+#: for a cut that differs a little.
 DURATION_FACTOR = 1.10
 DURATION_SLACK_S = 120.0
 MAX_REASON_CHARS = 300
@@ -155,7 +161,8 @@ class ResolveContext:
     """Everything `resolve_subtitle` needs besides the file: settings, tools, the console,
     the indexed local subtitle folders, the OpenSubtitles client (None when there are no
     credentials, or the login was refused: the online step is skipped and *offline_reason* is
-    what the WANTED record says), the aligner and the clock (both replaceable)."""
+    what the WANTED record says), the aligner, the source of the speech data and the clock (all
+    three replaceable)."""
 
     settings: Settings
     tools: Tools
@@ -164,6 +171,7 @@ class ResolveContext:
     client: SubtitleClient | None
     offline_reason: str = NO_CREDENTIALS
     align: Callable[..., AlignResult] = align_subtitle
+    speech: Callable[..., SpeechData] = get_speech
     now: Callable[[], datetime] = field(default=_utc_now)
 
 
@@ -219,8 +227,8 @@ class _PerFileLimit(Exception):
 class _Vetted:
     """The outcome of vetting a candidate: its accepted cues, or why it was rejected.
 
-    *keep* says a rejection is one a setting can undo (alignment score, length, cue count), so
-    that a download of it is kept for a later retry; a content rejection is not kept.
+    *keep* says a rejection is one a setting can undo (alignment and timing, length, cue count),
+    so that a download of it is kept for a later retry; a content rejection is not kept.
     """
 
     cues: NormalisedSubtitle | None
@@ -265,6 +273,7 @@ class _Resolution:
         self._probed = False
         self.notes: dict[str, list[str]] = {"sidecar": [], "local": [], "online": []}
         self._target: TitleYear | None = None
+        self._speech_data: SpeechData | None = None
 
     def run(self) -> SubtitleRecord:
         if len(self.rec.parts) > 1:
@@ -291,6 +300,18 @@ class _Resolution:
         if self._target is None:
             self._target = parse_library_name(self.rec.path)
         return self._target
+
+    def _speech(self) -> SpeechData:
+        """The film's speech data, obtained on first use and then reused for every candidate."""
+        if self._speech_data is None:
+            self._speech_data = self.ctx.speech(
+                self.ctx.tools,
+                self.info,
+                speech_cache_path(self.cache_dir, self.key),
+                self.settings,
+                self.ctx.reporter,
+            )
+        return self._speech_data
 
     def _record(self, status: SubtitleStatus, reason: str) -> SubtitleRecord:
         return replace(
@@ -364,45 +385,40 @@ class _Resolution:
             return None, "does not look English"
         return norm, ""
 
-    def _vet(self, norm: NormalisedSubtitle, names: CacheNames, hash_exact: bool) -> _Vetted:
-        """Language, alignment and the checks on its result. An `OSError` and `ToolNotFound`
-        propagate."""
+    def _vet(self, norm: NormalisedSubtitle, names: CacheNames) -> _Vetted:
+        """Language, alignment with its timing check, and the checks on its result. An `OSError`,
+        `ToolNotFound` and the errors of the speech data propagate."""
         if not looks_english(norm.cues):
             return _Vetted(None, "does not look English")
-        if hash_exact:
-            final, detail = norm, "matched by hash; not aligned"
-        else:
-            if not names.staged.exists():
-                self._cache_write(names.staged, norm.srt, fsync=True)
-            names.aligned.unlink(missing_ok=True)
-            aligned = self.ctx.align(
-                self.ctx.tools,
-                self.info.path,
-                names.staged,
-                names.aligned,
-                self.settings,
-                self.ctx.reporter,
-                hash_exact=False,
+        if not names.staged.exists():
+            self._cache_write(names.staged, norm.srt, fsync=True)
+        names.aligned.unlink(missing_ok=True)
+        aligned = self.ctx.align(
+            self.ctx.tools,
+            self._speech(),
+            names.staged,
+            names.aligned,
+            self.settings,
+            self.ctx.reporter,
+            label=self.info.path.name,
+        )
+        _log.info(
+            "%s: alignment %s: %s",
+            self.label,
+            "accepted" if aligned.ok else "rejected",
+            _safe(aligned.reason, 200),
+        )
+        if not aligned.ok or aligned.output is None:
+            return _Vetted(None, f"alignment failed: {aligned.reason}", keep=True)
+        final, why = self._reread(aligned.output)
+        if final is None:
+            return _Vetted(None, f"aligned output rejected: {why}")
+        if len(final.cues) * 100 < len(norm.cues) * MIN_CUES_KEPT_PERCENT:
+            return _Vetted(
+                None, f"alignment kept only {len(final.cues)} of {len(norm.cues)} cues", True
             )
-            _log.info(
-                "%s: alignment %s: %s",
-                self.label,
-                "accepted" if aligned.ok else "rejected",
-                _safe(aligned.reason, 200),
-            )
-            if not aligned.ok or aligned.output is None:
-                return _Vetted(None, f"alignment failed: {aligned.reason}", keep=True)
-            reread, why = self._reread(aligned.output)
-            if reread is None:
-                return _Vetted(None, f"aligned output rejected: {why}")
-            final = reread
-            if len(final.cues) * 100 < len(norm.cues) * MIN_CUES_KEPT_PERCENT:
-                return _Vetted(
-                    None, f"alignment kept only {len(final.cues)} of {len(norm.cues)} cues", True
-                )
-            detail = aligned.reason
         problem = self._length_problem(final)
-        return _Vetted(None, problem, keep=True) if problem else _Vetted(final, detail)
+        return _Vetted(None, problem, keep=True) if problem else _Vetted(final, aligned.reason)
 
     def _adopt_final(
         self, provider: str, names: CacheNames, hash_exact: bool
@@ -452,7 +468,7 @@ class _Resolution:
             adopted = self._adopt_final(provider, names, False)
             if adopted is not None:
                 return adopted
-            vetted = self._vet(norm, names, False)
+            vetted = self._vet(norm, names)
             if vetted.cues is None:
                 self._reject_file(provider, vetted.detail)
                 return None
@@ -665,7 +681,7 @@ class _Resolution:
                 self._remember(item.file_id)
                 raise self._unwritable(exc) from None
         try:
-            vetted = self._vet(norm, names, hash_exact)
+            vetted = self._vet(norm, names)
             if vetted.cues is None:
                 self._reject_online(item.file_id, names, vetted.detail, keep=vetted.keep)
                 return None

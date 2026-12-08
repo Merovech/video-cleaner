@@ -1,15 +1,43 @@
-"""Small helpers shared by the plan, calibrate and status/report tests (no media, no tools)."""
+"""Small helpers shared by the plan, calibrate, status/report and subtitle timing tests (no media,
+no tools)."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
 
+import numpy as np
+import numpy.typing as npt
+
 from video_cleaner.config import Settings
 from video_cleaner.probe import MediaInfo, VideoStream
 from video_cleaner.state import State
+from video_cleaner.subtitles.textfmt import Cue
 
 MTIME = 1_700_000_000.0
+
+
+def synthetic_speech(seed: int = 7, seconds: int = 600) -> tuple[npt.NDArray[np.bool_], list[Cue]]:
+    """Speech data with irregular dialogue, and the subtitle that fits it exactly."""
+    rng = np.random.default_rng(seed)
+    speech = np.zeros(seconds * 100, dtype=bool)
+    cues: list[Cue] = []
+    at = 2.0
+    while at < seconds - 5:
+        length = float(rng.uniform(1.0, 3.5))
+        speech[int(at * 100) : int((at + length) * 100)] = True
+        cues.append(Cue(int(at * 1000), int((at + length) * 1000), "line"))
+        at += length + float(rng.uniform(0.5, 6.0))
+    return speech, cues
+
+
+def moved(cues: Sequence[Cue], shift_s: float, after_s: float = 0.0) -> list[Cue]:
+    """*cues* with those starting at *after_s* or later shifted by *shift_s*."""
+    ms = int(shift_s * 1000)
+    return [
+        Cue(c.start_ms + ms, c.end_ms + ms, c.text) if c.start_ms >= after_s * 1000 else c
+        for c in cues
+    ]
 
 
 def make_info(path: Path, size: int, mtime: float = MTIME) -> MediaInfo:

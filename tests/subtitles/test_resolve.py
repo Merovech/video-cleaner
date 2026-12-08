@@ -28,6 +28,7 @@ from resolve_fakes import (
 from video_cleaner.atomicio import write_text_atomic
 from video_cleaner.state import SubtitleRecord, SubtitleStatus
 from video_cleaner.subtitles.align import ALIGN_MARKER
+from video_cleaner.subtitles.cache import cache_key, speech_cache_path
 from video_cleaner.subtitles.local import index_local_folders
 from video_cleaner.subtitles.resolve import (
     CacheUnwritable,
@@ -174,8 +175,7 @@ def test_a_found_record_is_complete_and_the_cache_holds_the_normalised_text(
     assert (out.path, out.size, out.mtime) == (case.sub.path, case.sub.size, case.sub.mtime)
     # The aligner was given the normalised SRT, not the ASS file.
     assert "Dialogue" not in case.aligner.calls[0].subtitle_text
-    assert case.aligner.calls[0].media == case.info.path
-    assert case.aligner.calls[0].hash_exact is False
+    assert case.aligner.calls[0].label == case.info.path.name
 
 
 def test_a_misaligned_local_candidate_falls_through_to_online(tmp_path: Path) -> None:
@@ -197,7 +197,10 @@ def test_a_non_english_local_file_is_rejected_by_its_content(tmp_path: Path) -> 
     case = local_case(tmp_path, srt_bytes(german=True), client=client)
     out = case.resolve()
     assert out.provider == "opensubtitles"
-    assert case.aligner.calls == []  # the hash-exact download needs no alignment either
+    # Only the download reached the aligner (a hash match is aligned like any other).
+    assert [c.subtitle.name.endswith("-opensubtitles-7.dl.srt") for c in case.aligner.calls] == [
+        True
+    ]
 
 
 def test_a_non_english_sidecar_is_rejected_and_the_next_source_is_tried(tmp_path: Path) -> None:
@@ -236,6 +239,32 @@ def test_a_missing_tool_propagates_and_the_job_aborts(tmp_path: Path) -> None:
     write_sidecar(case, ".srt", srt_bytes())
     with pytest.raises(ToolNotFound):
         case.resolve()
+
+
+# --- the speech data ------------------------------------------------------------------------
+
+
+def test_the_speech_data_is_obtained_once_for_all_the_candidates_of_a_file(
+    tmp_path: Path,
+) -> None:
+    case = local_case(
+        tmp_path, srt_bytes(tag="local"), aligner=FakeAligner(failing(), failing()), client=None
+    )
+    write_sidecar(case, ".srt", srt_bytes(tag="sidecar"))
+    case.resolve()
+    assert len(case.aligner.calls) == 2
+    assert len(case.speech.calls) == 1
+    assert case.aligner.calls[0].speech is case.aligner.calls[1].speech
+    call = case.speech.calls[0]
+    assert call.info == case.info
+    assert call.cache_file == speech_cache_path(case.cache_dir, cache_key(case.sub))
+
+
+def test_no_speech_data_is_obtained_without_a_candidate_to_check(tmp_path: Path) -> None:
+    case = make_case(tmp_path, client=FakeClient())
+    write_sidecar(case, ".srt", srt_bytes(german=True))  # rejected before it is aligned
+    case.resolve()
+    assert case.speech.calls == []
 
 
 # --- no client ------------------------------------------------------------------------------

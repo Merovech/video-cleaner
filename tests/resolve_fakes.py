@@ -1,7 +1,8 @@
-"""Fakes for the subtitle resolver tests: a client, an aligner and a ready-made case.
+"""Fakes for the subtitle resolver tests: a client, speech data, an aligner and a ready-made case.
 
-No network, no media and no real ffmpeg/ffsubsync: the client answers from lists, the aligner
-copies or fails on request, and the video is an empty file in a temporary library folder.
+No network, no media and no real ffmpeg/ffsubsync: the client answers from lists, the speech data
+is all quiet, the aligner copies or fails on request, and the video is a few bytes in a temporary
+library folder.
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from helpers import MTIME, make_info
 from media import RecordingReporter
 from video_cleaner.config import Settings
@@ -21,7 +24,7 @@ from video_cleaner.progress import Reporter
 from video_cleaner.state import FileRecord, Status, SubtitleRecord, SubtitleStatus
 from video_cleaner.subtitles.align import AlignResult
 from video_cleaner.subtitles.local import LocalSubtitle
-from video_cleaner.subtitles.models import QuotaInfo
+from video_cleaner.subtitles.models import AudioSource, QuotaInfo, SpeechData
 from video_cleaner.subtitles.opensubtitles import SubtitleResult
 from video_cleaner.subtitles.resolve import ResolveContext, resolve_subtitle
 from video_cleaner.tools import Tools
@@ -167,7 +170,7 @@ def passthrough() -> Behaviour:
     return run
 
 
-def failing(reason: str = "score 0.000 is not a positive match") -> Behaviour:
+def failing(reason: str = "timing check: correlation is below the minimum 0.25") -> Behaviour:
     def run(subtitle: Path, out: Path) -> AlignResult:
         return AlignResult(False, reason, 1.0, 1.0, 0.0)
 
@@ -194,12 +197,40 @@ def raising(exc: BaseException) -> Behaviour:
 
 
 @dataclass(frozen=True)
+class SpeechCall:
+    info: MediaInfo
+    cache_file: Path
+
+
+class FakeSpeech:
+    """Stands in for `get_speech`: records its calls and returns all-quiet speech data, or
+    raises *error*."""
+
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.error = error
+        self.calls: list[SpeechCall] = []
+
+    def __call__(
+        self,
+        tools: Tools,
+        info: MediaInfo,
+        cache_file: Path,
+        settings: Settings,
+        reporter: Reporter,
+    ) -> SpeechData:
+        self.calls.append(SpeechCall(info, cache_file))
+        if self.error is not None:
+            raise self.error
+        return SpeechData(np.zeros(10_000, dtype=np.bool_), AudioSource.CENTRE)
+
+
+@dataclass(frozen=True)
 class AlignCall:
-    media: Path
+    speech: SpeechData
     subtitle: Path
     out: Path
     subtitle_text: str
-    hash_exact: bool
+    label: str
 
 
 class FakeAligner:
@@ -212,17 +243,17 @@ class FakeAligner:
     def __call__(
         self,
         tools: Tools,
-        media: Path,
+        speech: SpeechData,
         subtitle: Path,
         out: Path,
         settings: Settings,
         reporter: Reporter,
         *,
-        hash_exact: bool = False,
+        label: str,
         timeout_s: float = 0.0,
     ) -> AlignResult:
         self.calls.append(
-            AlignCall(media, subtitle, out, subtitle.read_text(encoding="utf-8"), hash_exact)
+            AlignCall(speech, subtitle, out, subtitle.read_text(encoding="utf-8"), label)
         )
         behaviour = self._behaviours.pop(0) if self._behaviours else passthrough()
         return behaviour(subtitle, out)
@@ -238,6 +269,7 @@ class Case:
     ctx: ResolveContext
     client: FakeClient | None
     aligner: FakeAligner
+    speech: FakeSpeech
     movie_hash: str | None
     reporter: RecordingReporter = field(default_factory=RecordingReporter)
 
@@ -263,6 +295,7 @@ def make_case(
     *,
     client: FakeClient | None = None,
     aligner: FakeAligner | None = None,
+    speech: FakeSpeech | None = None,
     local_index: Sequence[LocalSubtitle] = (),
     movie_hash: str | None = MOVIE_HASH,
     name: str = MOVIE_NAME,
@@ -308,6 +341,7 @@ def make_case(
         english_audio=english_audio,
     )
     fake_aligner = aligner or FakeAligner()
+    fake_speech = speech or FakeSpeech()
     reporter = RecordingReporter()
     ctx = ResolveContext(
         settings=settings,
@@ -316,6 +350,19 @@ def make_case(
         local_index=tuple(local_index),
         client=client,
         align=fake_aligner,
+        speech=fake_speech,
         now=lambda: NOW,
     )
-    return Case(tmp_path, settings, rec, info, sub, ctx, client, fake_aligner, movie_hash, reporter)
+    return Case(
+        tmp_path,
+        settings,
+        rec,
+        info,
+        sub,
+        ctx,
+        client,
+        fake_aligner,
+        fake_speech,
+        movie_hash,
+        reporter,
+    )

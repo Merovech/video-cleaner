@@ -79,7 +79,9 @@ class Settings:
     forced_full_cues_per_hour: float = 150.0
     align_max_offset_s: float = 120.0
     align_scale_tolerance: float = 0.05
-    align_min_score: float = 0.0  # 0: no minimum (a score of zero or less is always refused)
+    # An aligned subtitle must correlate at least this well with the film's speech. Measured on
+    # real films: the lowest correct one gave 0.31, the highest of another film 0.15.
+    align_min_correlation: float = 0.25
     subtitle_max_bytes: int = 2_000_000
     subtitle_min_cues: int = 20
     subtitle_candidates_per_file: int = 3
@@ -275,7 +277,7 @@ def _validate(values: Mapping[str, Any]) -> None:
         0 <= values["align_scale_tolerance"] < 1, "align_scale_tolerance must be within [0, 1)"
     )
     _require(
-        values["align_min_score"] >= 0, "align_min_score must not be negative (0 sets no minimum)"
+        0 <= values["align_min_correlation"] < 1, "align_min_correlation must be within [0, 1)"
     )
     _require(values["subtitle_max_bytes"] > 0, "subtitle_max_bytes must be positive")
     _require(values["subtitle_min_cues"] >= 0, "subtitle_min_cues must not be negative")

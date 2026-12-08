@@ -18,7 +18,7 @@ import pytest
 
 from helpers import MTIME, make_info
 from media import RecordingReporter
-from resolve_fakes import NOW, FakeAligner, FakeClient, result, srt_bytes
+from resolve_fakes import NOW, FakeAligner, FakeClient, FakeSpeech, result, srt_bytes
 from video_cleaner.config import Settings
 from video_cleaner.consolefmt import Level
 from video_cleaner.probe import MediaInfo, ProbeError
@@ -217,6 +217,7 @@ class Rig:
             local_index=(),
             client=use,
             align=FakeAligner(),
+            speech=FakeSpeech(),
             now=lambda: NOW,
         )
 

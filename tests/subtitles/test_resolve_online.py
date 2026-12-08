@@ -76,7 +76,7 @@ def online(
 # --- the happy paths ------------------------------------------------------------------------
 
 
-def test_a_hash_exact_result_skips_the_aligner_and_caches_the_normalised_text(
+def test_a_hash_exact_result_is_aligned_and_caches_the_normalised_text(
     tmp_path: Path,
 ) -> None:
     raw = srt_bytes(tag="os").replace(b"\n", b"\r\n")
@@ -87,11 +87,25 @@ def test_a_hash_exact_result_skips_the_aligner_and_caches_the_normalised_text(
     assert out.provider == "opensubtitles"
     assert out.provenance == "English (OpenSubtitles)"
     assert out.hash_exact is True
-    assert case.aligner.calls == []
+    assert len(case.aligner.calls) == 1
     assert out.cache_path == case.cache_dir / f"{key_of(case)}-opensubtitles-7.srt"
     assert out.cache_path.read_text(encoding="utf-8") == normalised(raw)
     assert out.sha256 == hashlib.sha256(out.cache_path.read_bytes()).hexdigest()
     assert case.cache_files() == [f"{key_of(case)}-opensubtitles-7.srt"]
+
+
+def test_a_hash_exact_result_that_fails_the_alignment_is_rejected_and_kept(
+    tmp_path: Path,
+) -> None:
+    client = FakeClient(hash_results=[result(7, hash_match=True)], downloads={7: srt_bytes()})
+    case = online(tmp_path, client, failing())
+    out = case.resolve()
+    assert out.status is SubtitleStatus.UNAVAILABLE
+    assert out.hash_exact is False
+    assert out.tried_ids == (7,)
+    assert len(case.aligner.calls) == 1
+    assert "timing check" in out.reason
+    assert case.cache_files() == [f"{key_of(case)}-opensubtitles-7.dl.srt"]
 
 
 def test_a_title_result_is_aligned_and_the_cache_holds_the_aligned_normalised_text(
@@ -105,7 +119,7 @@ def test_a_title_result_is_aligned_and_the_cache_holds_the_aligned_normalised_te
     assert out.hash_exact is False
     assert out.cache_path is not None
     assert out.cache_path.read_text(encoding="utf-8") == normalised(aligned)
-    assert case.aligner.calls[0].hash_exact is False
+    assert len(case.aligner.calls) == 1
     assert case.cache_files() == [out.cache_path.name]  # the intermediates are gone
 
 
@@ -237,7 +251,11 @@ def test_candidates_exhausted_gives_unavailable_with_a_reason(tmp_path: Path) ->
         downloads={1: srt_bytes(tag="one"), 2: srt_bytes(tag="two")},
     )
     case = online(
-        tmp_path, client, failing("score 0.000 is not a positive match"), failing(), movie_hash=None
+        tmp_path,
+        client,
+        failing("timing check: part 4 of 6 is 30.0 s off"),
+        failing(),
+        movie_hash=None,
     )
     out = case.resolve()
     assert out.status is SubtitleStatus.UNAVAILABLE
@@ -246,7 +264,7 @@ def test_candidates_exhausted_gives_unavailable_with_a_reason(tmp_path: Path) ->
     assert out.reason.startswith(
         "no English subtitle found: sidecar none, local none, OpenSubtitles tried 2"
     )
-    assert "not a positive match" in out.reason
+    assert "part 4 of 6 is 30.0 s off" in out.reason
     assert len(out.reason) < 300
     assert case.cache_files() == [  # both downloads are kept: an alignment rejection is tunable
         f"{key_of(case)}-opensubtitles-1.dl.srt",
@@ -398,7 +416,7 @@ def test_a_hash_search_result_without_a_hash_match_needs_the_title_to_match(
     out = case.resolve()
     assert client.download_calls == [2]
     assert out.hash_exact is False
-    assert case.aligner.calls  # not trusted by hash, so it was aligned
+    assert case.aligner.calls
 
 
 def test_a_title_search_result_is_never_hash_exact_even_if_it_says_so(tmp_path: Path) -> None:
@@ -679,6 +697,7 @@ def test_a_finished_cache_file_is_adopted_with_no_download_and_no_alignment(
     assert again.cache_path == done.cache_path
     assert again.sha256 == done.sha256
     assert second.download_calls == []
+    assert len(case.speech.calls) == 1  # the first run's: an adopted result needs no speech
 
 
 def test_a_cache_file_that_is_not_our_normalised_output_is_not_adopted(tmp_path: Path) -> None:
@@ -959,7 +978,7 @@ def test_a_candidate_rejected_by_alignment_keeps_its_download(tmp_path: Path) ->
 
 def test_a_retry_after_relaxing_the_alignment_threshold_needs_no_download(tmp_path: Path) -> None:
     client = FakeClient(title_results=[result(1)], downloads={1: srt_bytes(tag="one")})
-    case = online(tmp_path, client, failing("score 0.5 is below the minimum"), movie_hash=None)
+    case = online(tmp_path, client, failing(), movie_hash=None)
     first = case.resolve()
     assert first.status is SubtitleStatus.UNAVAILABLE and client.download_calls == [1]
 

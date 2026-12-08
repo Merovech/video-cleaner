@@ -1,15 +1,17 @@
-"""Aligning a subtitle to a video's audio with ffsubsync, and judging the result.
+"""Aligning a subtitle to a film's speech with ffsubsync, and judging the result.
 
-`align_subtitle` runs ffsubsync, which listens to the video's first audio stream for speech and
-finds the shift (and the frame-rate change, if any) that makes the subtitle fit it. ffsubsync
-reports the numbers only in its log, and it exits with 0 even when it failed to sync, so the
-log is read (`parse_ffsubsync_log`) and the result is judged against the user's limits
-(`accept_alignment`) before the output is trusted. Whatever ffsubsync writes is checked like any
-other subtitle (`normalise_subtitle`) before it is returned.
+`align_subtitle` gives ffsubsync the film's speech data (`subtitles.speech`) as its reference, so
+ffsubsync does no detection of its own, and it finds the shift (and the frame-rate change, if
+any) that makes the subtitle fit. ffsubsync reports the numbers only in its log, and it exits
+with 0 even when it failed to sync, so the log is read (`parse_ffsubsync_log`) and the offset and
+scale are held to the user's limits (`accept_alignment`). Whatever ffsubsync writes is checked
+like any other subtitle (`normalise_subtitle`), and then against the speech data
+(`timing.check_timing`): ffsubsync always returns a best fit, and its score says nothing about
+whether the fit is right.
 
-The video is only read; ffsubsync's files go to a work folder beside the output and are removed.
-Nothing here raises for a tool that fails, times out or writes rubbish: that is a failed
-`AlignResult`. A tool that is not installed still raises `ToolNotFound`, like everywhere else.
+ffsubsync's files go to a work folder beside the output and are removed. Nothing here raises for
+a tool that fails, times out or writes rubbish: that is a failed `AlignResult`. A tool that is not
+installed still raises `ToolNotFound`, like everywhere else.
 """
 
 from __future__ import annotations
@@ -27,16 +29,21 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
+
 from video_cleaner.atomicio import read_bytes_capped, write_text_atomic
 from video_cleaner.cmdline import flatten
 from video_cleaner.config import Settings
 from video_cleaner.logging_setup import printable
 from video_cleaner.progress import Reporter
+from video_cleaner.subtitles.models import AudioSource, SpeechData
 from video_cleaner.subtitles.textfmt import (
+    NormalisedSubtitle,
     SubtitleRejected,
     normalise_newlines,
     normalise_subtitle,
 )
+from video_cleaner.subtitles.timing import TimingVerdict, check_timing
 from video_cleaner.tools import (
     ToolFailed,
     ToolOutputError,
@@ -50,8 +57,8 @@ from video_cleaner.tools import (
 
 _log = logging.getLogger("video_cleaner.subtitles.align")
 
-#: Overall limit for one ffsubsync run. It reads the whole audio track (possibly over the
-#: network), which takes minutes for a film; an hour is far past any healthy run.
+#: Overall limit for one ffsubsync run. With speech data as its reference it takes seconds;
+#: an hour is far past any healthy run.
 ALIGN_TIMEOUT_S = 3600.0
 # ffsubsync's log is mostly one line per skipped cue; those warnings come before the report of
 # the numbers and a traceback, if any, after it. A log past this cap is cut off at its end, so
@@ -63,11 +70,6 @@ _SCALE_SLACK = 1e-9
 #: inside is at or next to the edge, so an offset within this margin (five samples) of the
 #: limit is a clamped search, not a result.
 CLAMP_EPSILON_S = 0.05
-#: Less speech than this in the video's audio (the "total of speech segments" ffsubsync logs,
-#: counted in 10 ms frames) cannot anchor an alignment: a silent or music-only track gives
-#: arbitrary numbers that look like a match. A real film has minutes of dialogue.
-MIN_REFERENCE_SPEECH_S = 5.0
-_SPEECH_FRAMES_PER_S = 100.0
 # The excerpt of ffsubsync's output that goes to the log when a run fails.
 _EXCERPT_LINES = 10
 _CONSOLE_COLUMNS = "1000"
@@ -80,6 +82,7 @@ ALIGN_MARKER = ".video-cleaner-align"
 _STAGED_INPUT = "input.srt"
 _STAGED_OUTPUT = "aligned.srt"
 _STAGED_LOG = "ffsubsync.log"
+_STAGED_SPEECH = "speech.npz"  # ffsubsync knows a speech reference by this extension
 
 _TRACEBACK_MARK = "Traceback (most recent call last)"
 _NO_SPEECH_MARK = "Unable to detect speech"
@@ -100,7 +103,6 @@ def _report_pattern(label: str) -> re.Pattern[str]:
 _SCORE_RE = _report_pattern("score")
 _OFFSET_RE = _report_pattern("offset seconds")
 _SCALE_RE = _report_pattern("framerate scale factor")
-_SPEECH_RE = _report_pattern("total of speech segments")
 
 
 @dataclass(frozen=True)
@@ -108,8 +110,9 @@ class AlignResult:
     """The outcome of aligning one subtitle.
 
     *reason* is short and safe to log or show (no paths, no subtitle text). The numbers are
-    ffsubsync's, when it got far enough to report them; *output* is the aligned subtitle, only
-    when *ok*.
+    ffsubsync's, when it got far enough to report them (the score is only recorded, never
+    judged); *output* is the aligned subtitle, only when *ok*; *timing* is the verdict of the
+    timing check, when the alignment got as far as that.
     """
 
     ok: bool
@@ -118,6 +121,7 @@ class AlignResult:
     scale: float | None = None
     score: float | None = None
     output: Path | None = None
+    timing: TimingVerdict | None = None
 
 
 def _last_number(pattern: re.Pattern[str], text: str) -> float | None:
@@ -143,49 +147,22 @@ def parse_ffsubsync_log(text: str) -> tuple[float | None, float | None, float | 
     )
 
 
-def parse_reference_speech_s(text: str) -> float | None:
-    """Seconds of speech ffsubsync found in the video's audio, or None if it did not say.
-
-    It logs ``total of speech segments: 3022.0``, the number of 10 ms frames with speech.
-    """
-    frames = _last_number(_SPEECH_RE, normalise_newlines(text))
-    return None if frames is None else frames / _SPEECH_FRAMES_PER_S
-
-
-def accept_reference_speech(speech_s: float | None) -> tuple[bool, str]:
-    """Whether the video's audio held enough speech (`MIN_REFERENCE_SPEECH_S`) to align to.
-
-    An unknown total is rejected: ffsubsync always logs it for a video, so its absence means
-    the log is not what this code understands.
-    """
-    if speech_s is None or not math.isfinite(speech_s):
-        return False, "ffsubsync did not report how much speech it found"
-    if speech_s < MIN_REFERENCE_SPEECH_S:
-        return False, (
-            f"only {speech_s:.1f} s of speech found in the audio "
-            f"(at least {MIN_REFERENCE_SPEECH_S:g} s needed)"
-        )
-    return True, f"{speech_s:.1f} s of speech"
-
-
 def accept_alignment(
-    offset_s: float | None, scale: float | None, score: float | None, settings: Settings
+    offset_s: float | None, scale: float | None, settings: Settings
 ) -> tuple[bool, str]:
-    """Whether an alignment is believable, with a reason carrying the numbers.
+    """Whether ffsubsync's numbers are within the limits, with a reason carrying them.
 
     Rejected: a missing or non-finite number; an offset beyond ``align_max_offset_s`` seconds
     either way, or within `CLAMP_EPSILON_S` of it (the search was cut off there); a framerate
-    scale further than ``align_scale_tolerance`` from 1; a score of zero or less, whatever
-    ``align_min_score`` says (ffsubsync scores agreement minus disagreement, so zero is no
-    evidence and a negative score is an anti-correlated, plainly wrong match); and, when
-    ``align_min_score`` is above zero, a score below it.
+    scale further than ``align_scale_tolerance`` from 1. Being accepted here does not make the
+    alignment right: the timing check decides that.
     """
     missing = [
         name
-        for name, value in (("offset", offset_s), ("scale", scale), ("score", score))
+        for name, value in (("offset", offset_s), ("scale", scale))
         if value is None or not math.isfinite(value)
     ]
-    if missing or offset_s is None or scale is None or score is None:
+    if missing or offset_s is None or scale is None:
         return False, f"ffsubsync did not report a usable {', '.join(missing)}"
     if abs(offset_s) > settings.align_max_offset_s:
         return False, (
@@ -205,11 +182,7 @@ def accept_alignment(
             f"framerate scale {scale:.3f} differs from 1 by more than "
             f"{settings.align_scale_tolerance:g}"
         )
-    if score <= 0:
-        return False, f"score {score:.3f} is not a positive match"
-    if settings.align_min_score > 0 and score < settings.align_min_score:
-        return False, f"score {score:.3f} is below the minimum {settings.align_min_score:g}"
-    return True, f"offset {offset_s:+.3f} s, framerate scale {scale:.3f}, score {score:.3f}"
+    return True, f"offset {offset_s:+.3f} s, framerate scale {scale:.3f}"
 
 
 def _child_env(tools: Tools) -> dict[str, str]:
@@ -307,7 +280,7 @@ def probe_ffsubsync(
     return ProbeResult(False, first or f"exit {code}")
 
 
-def _command(media: Path, staged_in: Path, staged_out: Path, settings: Settings) -> list[str]:
+def _command(reference: Path, staged_in: Path, staged_out: Path, settings: Settings) -> list[str]:
     return [
         *flatten(
             tuple(ffsubsync_command()),
@@ -319,12 +292,8 @@ def _command(media: Path, staged_in: Path, staged_out: Path, settings: Settings)
             ("--encoding", "utf-8"),
             # How far the subtitle may be moved: the user's limit.
             ("--max-offset-seconds", repr(float(settings.align_max_offset_s))),
-            # Listen to the first audio track.
-            ("--reference-stream", "a:0"),
-            # webrtc voice detection only. "auditok" is GPLv3 and is never used.
-            ("--vad", "webrtc"),
-            # The video, after "--" so a name that starts with "-" is not read as an option.
-            ("--", str(media)),
+            # The speech data, after "--" so a path that starts with "-" is not an option.
+            ("--", str(reference)),
         )
     ]
 
@@ -371,8 +340,8 @@ def _failure_reason(text: str, what: str) -> str:
     return what
 
 
-def _validated_srt(path: Path, settings: Settings) -> tuple[str | None, str]:
-    """(clean SRT text, "") for ffsubsync's output, or (None, why it is unusable)."""
+def _validated_srt(path: Path, settings: Settings) -> tuple[NormalisedSubtitle | None, str]:
+    """(ffsubsync's output as clean cues, "") or (None, why it is unusable)."""
     try:
         raw = read_bytes_capped(path, settings.subtitle_max_bytes)
     except FileNotFoundError:
@@ -390,22 +359,20 @@ def _validated_srt(path: Path, settings: Settings) -> tuple[str | None, str]:
         )
     except SubtitleRejected as exc:
         return None, f"ffsubsync output rejected: {exc}"
-    return cleaned.srt, ""
+    return cleaned, ""
 
 
 def _run(
     tools: Tools,
-    media: Path,
     work: Path,
-    out_label: str,
+    label: str,
     settings: Settings,
     reporter: Reporter,
     timeout_s: float,
 ) -> tuple[ToolResult | None, str, str]:
     """Run ffsubsync: (its result, the log text, "") or (None, the log text, why it failed)."""
     log_path = work / _STAGED_LOG
-    cmd = _command(media, work / _STAGED_INPUT, work / _STAGED_OUTPUT, settings)
-    label = f"align subtitle to {printable(out_label, _LABEL_CHARS)}"
+    cmd = _command(work / _STAGED_SPEECH, work / _STAGED_INPUT, work / _STAGED_OUTPUT, settings)
     try:
         result = run_tool(
             cmd,
@@ -438,56 +405,59 @@ def _run(
 
 def align_subtitle(
     tools: Tools,
-    media: Path,
+    speech: SpeechData,
     subtitle: Path,
     out: Path,
     settings: Settings,
     reporter: Reporter,
     *,
-    hash_exact: bool = False,
+    label: str,
     timeout_s: float = ALIGN_TIMEOUT_S,
 ) -> AlignResult:
-    """Align *subtitle* (already SRT) to the audio of *media*, writing the result to *out*.
+    """Align *subtitle* (already SRT) to *speech* and check the result, writing it to *out*.
 
-    *media* is only read and may be on a read-only share; ffsubsync's work files live in a
+    *label* names the video on the console and in the log. ffsubsync's work files live in a
     folder created beside *out* and removed afterwards, and *out* is only written (atomically)
-    once the alignment is believable and the output is a valid subtitle. A failed alignment
-    leaves *out* as it was. With *hash_exact* (the subtitle was matched to this very file by
-    its hash, so it already fits) nothing is run and the subtitle itself is the output.
+    once the offset and scale are within the limits, the output is a valid subtitle and its
+    timing fits *speech*. A failed alignment leaves *out* as it was.
     """
-    if hash_exact:
-        return AlignResult(
-            ok=True, reason="matched this file by hash; no alignment needed", output=subtitle
-        )
     out.parent.mkdir(parents=True, exist_ok=True)
+    task = f"align subtitle to {printable(label, _LABEL_CHARS)}"
     with work_folder(out.parent) as work:
         shutil.copyfile(subtitle, work / _STAGED_INPUT)
-        result, text, why = _run(tools, media, work, media.name, settings, reporter, timeout_s)
+        np.savez_compressed(work / _STAGED_SPEECH, speech=speech.speech.astype(np.float32))
+        result, text, why = _run(tools, work, task, settings, reporter, timeout_s)
         if result is None:
             return AlignResult(ok=False, reason=why)
-        label = f"align subtitle to {printable(media.name, _LABEL_CHARS)}"
         if result.returncode != 0:
-            _log.warning("%s: ffsubsync exited with code %d", label, result.returncode)
-            log_excerpt(_log, label, "ffsubsync", text)
+            _log.warning("%s: ffsubsync exited with code %d", task, result.returncode)
+            log_excerpt(_log, task, "ffsubsync", text)
             return AlignResult(
                 ok=False,
                 reason=_failure_reason(text, f"ffsubsync exited with code {result.returncode}"),
             )
         if _TRACEBACK_MARK in text:
-            _log.warning("%s: ffsubsync reported an error", label)
-            log_excerpt(_log, label, "ffsubsync", text)
+            _log.warning("%s: ffsubsync reported an error", task)
+            log_excerpt(_log, task, "ffsubsync", text)
             return AlignResult(
                 ok=False, reason=_failure_reason(text, "ffsubsync reported an error")
             )
         offset_s, scale, score = parse_ffsubsync_log(text)
-        enough_speech, speech_reason = accept_reference_speech(parse_reference_speech_s(text))
-        if not enough_speech:
-            return AlignResult(False, speech_reason, offset_s, scale, score)
-        accepted, reason = accept_alignment(offset_s, scale, score, settings)
+        accepted, numbers = accept_alignment(offset_s, scale, settings)
         if not accepted:
-            return AlignResult(False, reason, offset_s, scale, score)
-        srt, problem = _validated_srt(work / _STAGED_OUTPUT, settings)
-        if srt is None:
+            return AlignResult(False, numbers, offset_s, scale, score)
+        aligned, problem = _validated_srt(work / _STAGED_OUTPUT, settings)
+        if aligned is None:
             return AlignResult(False, problem, offset_s, scale, score)
-        write_text_atomic(out, srt)
-        return AlignResult(True, reason, offset_s, scale, score, out)
+        verdict = check_timing(
+            speech.speech,
+            aligned.cues,
+            centre=speech.source is AudioSource.CENTRE,
+            min_correlation=settings.align_min_correlation,
+        )
+        if not verdict.ok:
+            reason = f"timing check: {verdict.reason}; {numbers}"
+            return AlignResult(False, reason, offset_s, scale, score, timing=verdict)
+        write_text_atomic(out, aligned.srt)
+        reason = f"{numbers}, {verdict.reason}"
+        return AlignResult(True, reason, offset_s, scale, score, out, verdict)
