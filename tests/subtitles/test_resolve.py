@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import logging
 import os
@@ -19,6 +20,7 @@ from resolve_fakes import (
     Case,
     FakeAligner,
     FakeClient,
+    FakeSpeech,
     failing,
     make_case,
     raising,
@@ -31,10 +33,13 @@ from video_cleaner.subtitles.align import ALIGN_MARKER
 from video_cleaner.subtitles.cache import cache_key, speech_cache_path
 from video_cleaner.subtitles.local import index_local_folders
 from video_cleaner.subtitles.resolve import (
+    AudioFailed,
     CacheUnwritable,
+    ResolveStop,
     sidecar_candidates,
     sweep_align_workdirs,
 )
+from video_cleaner.subtitles.speech import SpeechFailed, SpeechUnusable
 from video_cleaner.subtitles.textfmt import normalise_subtitle
 from video_cleaner.tools import ToolNotFound
 
@@ -265,6 +270,74 @@ def test_no_speech_data_is_obtained_without_a_candidate_to_check(tmp_path: Path)
     write_sidecar(case, ".srt", srt_bytes(german=True))  # rejected before it is aligned
     case.resolve()
     assert case.speech.calls == []
+
+
+def file_case(tmp_path: Path, source: str, speech: FakeSpeech) -> Case:
+    """A case with one *source* candidate ("sidecar" or "local") and an online result too."""
+    client = FakeClient(
+        hash_results=[result(7, hash_match=True)], downloads={7: srt_bytes(tag="os")}
+    )
+    if source == "local":
+        return local_case(tmp_path, srt_bytes(tag="local"), client=client, speech=speech)
+    case = make_case(tmp_path, client=client, speech=speech)
+    write_sidecar(case, ".srt", srt_bytes(tag="sidecar"))
+    return case
+
+
+@pytest.mark.parametrize("source", ["sidecar", "local"])
+def test_unusable_audio_makes_the_record_unavailable_without_going_online(
+    tmp_path: Path, source: str
+) -> None:
+    case = file_case(tmp_path, source, FakeSpeech(SpeechUnusable("too little speech")))
+    out = case.resolve(replace(case.sub, tried_ids=(5,), attempts=1))
+    assert out.status is SubtitleStatus.UNAVAILABLE
+    assert out.reason == "timing cannot be checked: too little speech"
+    assert (out.tried_ids, out.attempts) == ((5,), 1)
+    assert case.client is not None and case.client.calls == 0
+    assert case.aligner.calls == []
+    assert len(case.speech.calls) == 1
+    assert case.cache_files() == []
+
+
+@pytest.mark.parametrize("source", ["sidecar", "local"])
+def test_a_failed_audio_read_stops_and_blames_no_file(
+    tmp_path: Path, source: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    case = file_case(tmp_path, source, FakeSpeech(SpeechFailed("reading the audio failed")))
+    with caplog.at_level(logging.DEBUG), pytest.raises(AudioFailed) as caught:
+        case.resolve()
+    assert isinstance(caught.value, ResolveStop)
+    assert caught.value.reason == "the audio could not be read: reading the audio failed"
+    record = caught.value.record
+    assert record.status is SubtitleStatus.WANTED
+    assert record.reason == caught.value.reason
+    assert (record.tried_ids, record.attempts) == ((), 0)
+    assert case.client is not None and case.client.calls == 0
+    assert len(case.speech.calls) == 1
+    assert "rejected" not in caplog.text
+    assert case.cache_files() == []
+
+
+@pytest.mark.parametrize("source", ["sidecar", "local"])
+def test_a_full_cache_drive_while_reading_the_audio_stops_instead_of_rejecting_the_file(
+    tmp_path: Path, source: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    full = OSError(errno.ENOSPC, "not enough room to read the audio")
+    case = file_case(tmp_path, source, FakeSpeech(full))
+    with caplog.at_level(logging.DEBUG), pytest.raises(CacheUnwritable) as caught:
+        case.resolve()
+    assert caught.value.record.status is SubtitleStatus.WANTED
+    assert case.client is not None and case.client.calls == 0
+    assert len(case.speech.calls) == 1
+    assert "rejected" not in caplog.text
+    assert case.cache_files() == []
+
+
+def test_a_missing_ffmpeg_while_reading_the_audio_propagates(tmp_path: Path) -> None:
+    case = file_case(tmp_path, "sidecar", FakeSpeech(ToolNotFound("ffmpeg")))
+    with pytest.raises(ToolNotFound):
+        case.resolve()
+    assert case.client is not None and case.client.calls == 0
 
 
 # --- no client ------------------------------------------------------------------------------

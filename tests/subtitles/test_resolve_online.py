@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import logging
 import os
@@ -19,6 +20,7 @@ from resolve_fakes import (
     Case,
     FakeAligner,
     FakeClient,
+    FakeSpeech,
     failing,
     make_case,
     passthrough,
@@ -38,13 +40,16 @@ from video_cleaner.subtitles.opensubtitles import (
     DownloadNotCounted,
     ProviderError,
     QuotaExhausted,
+    SubtitleResult,
 )
 from video_cleaner.subtitles.resolve import (
+    AudioFailed,
     CacheUnwritable,
     OnlineFailure,
     QuotaStop,
     ResolveStop,
 )
+from video_cleaner.subtitles.speech import SpeechFailed, SpeechUnusable
 from video_cleaner.subtitles.textfmt import normalise_subtitle
 from video_cleaner.tools import ToolNotFound
 
@@ -1157,3 +1162,187 @@ def test_without_a_client_the_record_says_why_in_the_contexts_words(tmp_path: Pa
     out = case.resolve()
     assert out.status is SubtitleStatus.WANTED
     assert out.reason == "unavailable: the login was refused"
+
+
+# --- the speech data comes before the first download ---------------------------------------------
+
+
+def two_results() -> FakeClient:
+    return FakeClient(
+        title_results=[result(1), result(2)],
+        downloads={n: srt_bytes(tag=str(n)) for n in (1, 2)},
+    )
+
+
+def keep_download(case: Case, file_id: int) -> str:
+    """Put the download a stopped run kept for *file_id* into the cache; its name."""
+    case.cache_dir.mkdir(parents=True, exist_ok=True)
+    name = f"{key_of(case)}-opensubtitles-{file_id}.dl.srt"
+    (case.cache_dir / name).write_text(normalised(srt_bytes(tag="kept")), encoding="utf-8")
+    return name
+
+
+def test_the_speech_data_is_obtained_once_and_before_the_first_download(tmp_path: Path) -> None:
+    events: list[str] = []
+
+    class Speech(FakeSpeech):
+        def __call__(self, *args: Any) -> Any:
+            events.append("speech")
+            return super().__call__(*args)
+
+    class Client(FakeClient):
+        def download(self, result: SubtitleResult, *, max_bytes: int) -> bytes:
+            events.append(f"download {result.file_id}")
+            return super().download(result, max_bytes=max_bytes)
+
+    client = Client(
+        title_results=[result(1), result(2)],
+        downloads={n: srt_bytes(tag=str(n)) for n in (1, 2)},
+    )
+    case = online(tmp_path, client, failing(), failing(), movie_hash=None, speech=Speech())
+    case.resolve()
+    assert events == ["speech", "download 1", "download 2"]
+
+
+def test_unusable_audio_spends_no_download(tmp_path: Path) -> None:
+    client = two_results()
+    speech = FakeSpeech(SpeechUnusable("too little speech"))
+    case = online(tmp_path, client, movie_hash=None, speech=speech)
+    out = case.resolve(replace(case.sub, tried_ids=(9,), attempts=1))
+    assert out.status is SubtitleStatus.UNAVAILABLE
+    assert out.reason == "timing cannot be checked: too little speech"
+    assert (out.tried_ids, out.attempts) == ((9,), 1)
+    assert client.download_calls == []
+    assert len(case.speech.calls) == 1
+    assert case.cache_files() == []
+
+
+def test_a_failed_audio_read_spends_no_download(tmp_path: Path) -> None:
+    client = two_results()
+    speech = FakeSpeech(SpeechFailed("speech detection failed"))
+    case = online(tmp_path, client, movie_hash=None, speech=speech)
+    with pytest.raises(AudioFailed) as caught:
+        case.resolve(replace(case.sub, tried_ids=(9,), attempts=1))
+    record = caught.value.record
+    assert record.status is SubtitleStatus.WANTED
+    assert (record.tried_ids, record.attempts) == ((9,), 1)
+    assert client.download_calls == []
+    assert len(case.speech.calls) == 1
+    assert case.cache_files() == []
+
+
+def test_a_full_cache_drive_while_reading_the_audio_spends_no_download(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = two_results()
+    speech = FakeSpeech(OSError(errno.ENOSPC, "not enough room to read the audio"))
+    case = online(tmp_path, client, movie_hash=None, speech=speech)
+    with caplog.at_level(logging.DEBUG), pytest.raises(CacheUnwritable) as caught:
+        case.resolve()
+    assert (caught.value.record.tried_ids, caught.value.record.attempts) == ((), 0)
+    assert client.download_calls == []
+    assert len(case.speech.calls) == 1
+    assert "rejected" not in caplog.text
+    assert "file error" not in caplog.text
+
+
+def test_a_missing_ffmpeg_before_a_download_propagates(tmp_path: Path) -> None:
+    client = two_results()
+    speech = FakeSpeech(ToolNotFound("ffmpeg"))
+    case = online(tmp_path, client, movie_hash=None, speech=speech)
+    with pytest.raises(ToolNotFound):
+        case.resolve()
+    assert client.download_calls == []
+
+
+@pytest.mark.parametrize(
+    ("error", "stop"),
+    [
+        (SpeechFailed("reading the audio failed"), AudioFailed),
+        (OSError(errno.ENOSPC, "no room"), CacheUnwritable),
+    ],
+    ids=["failed", "full"],
+)
+def test_a_kept_download_survives_an_audio_failure_and_is_not_blamed(
+    tmp_path: Path, error: Exception, stop: type[ResolveStop]
+) -> None:
+    client = two_results()
+    case = online(tmp_path, client, movie_hash=None, speech=FakeSpeech(error))
+    name = keep_download(case, 1)
+    with pytest.raises(stop) as caught:
+        case.resolve()
+    assert caught.value.record.tried_ids == ()
+    assert client.download_calls == []
+    assert len(case.speech.calls) == 1
+    assert case.cache_files() == [name]
+
+
+def test_a_kept_download_of_unusable_audio_stays_and_nothing_is_downloaded(
+    tmp_path: Path,
+) -> None:
+    client = two_results()
+    speech = FakeSpeech(SpeechUnusable("the video has no audio stream"))
+    case = online(tmp_path, client, movie_hash=None, speech=speech)
+    name = keep_download(case, 1)
+    out = case.resolve()
+    assert out.status is SubtitleStatus.UNAVAILABLE
+    assert out.tried_ids == ()
+    assert client.download_calls == []
+    assert case.cache_files() == [name]
+
+
+@pytest.mark.parametrize("why", ["no results", "unusable results", "all tried", "capped"])
+def test_no_speech_data_is_obtained_without_a_result_to_download(tmp_path: Path, why: str) -> None:
+    results = {
+        "no results": [],
+        "unusable results": [
+            result(1, foreign_parts_only=True),
+            result(2, title="Another Film"),
+        ],
+        "all tried": [result(1), result(2)],
+        "capped": [result(1)],
+    }[why]
+    client = FakeClient(title_results=results, downloads={})
+    case = online(tmp_path, client, movie_hash=None)
+    sub = case.sub
+    if why == "all tried":
+        sub = replace(sub, tried_ids=(1, 2), attempts=2)
+    if why == "capped":
+        sub = replace(sub, attempts=3)
+    assert case.resolve(sub).status is SubtitleStatus.UNAVAILABLE
+    assert case.speech.calls == []
+    assert client.download_calls == []
+
+
+def test_no_speech_data_is_obtained_when_the_cap_leaves_only_a_kept_download_of_another_id(
+    tmp_path: Path,
+) -> None:
+    client = two_results()
+    case = online(tmp_path, client, movie_hash=None)
+    keep_download(case, 99)  # makes the search worth doing, but neither result is that id
+    out = case.resolve(replace(case.sub, attempts=3))
+    assert out.status is SubtitleStatus.UNAVAILABLE
+    assert case.speech.calls == []
+    assert client.download_calls == []
+
+
+@pytest.mark.parametrize("blocked", ["quota", "cache"])
+def test_no_speech_data_is_obtained_when_a_download_is_not_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked: str
+) -> None:
+    client = two_results()
+    stop: type[ResolveStop] = QuotaStop
+    if blocked == "quota":
+        client.quota = QuotaInfo(0, NOW + timedelta(hours=3))
+    else:
+
+        def broken(folder: Path) -> None:
+            raise OSError("read-only")
+
+        monkeypatch.setattr("video_cleaner.subtitles.resolve.probe_writable", broken)
+        stop = CacheUnwritable
+    case = online(tmp_path, client, movie_hash=None)
+    with pytest.raises(stop):
+        case.resolve()
+    assert case.speech.calls == []
+    assert client.download_calls == []
