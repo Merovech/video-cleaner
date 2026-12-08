@@ -8,8 +8,9 @@ Status: early development. `doctor`, `survey`, `plan`, `calibrate`, `run`,
 search and keeps an output only if it passes the VMAF guard and is at least 10% smaller.
 
 Subtitles: `survey` checks which files lack an English subtitle, `subs resolve | status |
-retry` finds one for each (a sidecar file, your own subtitle folders, then OpenSubtitles, aligned
-to the audio with ffsubsync unless it was made for this very file; `auth` stores the OpenSubtitles credentials) and `run` adds it to the
+retry` finds one for each (a sidecar file, your own subtitle folders, then OpenSubtitles; each is
+aligned with ffsubsync to where the film's audio has speech and its timing checked against it;
+`auth` stores the OpenSubtitles credentials) and `run` adds it to the
 MKV as a new track. OpenSubtitles allows a limited number of downloads a day, so the lookups
 spread over days. See the [daily routine](docs/usage.md#daily-routine) for the order of the
 commands, and [docs/usage.md](docs/usage.md) for all commands, the run model, all settings and
@@ -42,8 +43,8 @@ creates a private `%LOCALAPPDATA%\video-cleaner\config.toml` from `config.exampl
 - [uv](https://docs.astral.sh/uv/)
 - ffmpeg and ffprobe built with `libx265` and `libvmaf`
 - MKVToolNix (`mkvmerge`)
-- For subtitles: `ffsubsync` (installed with the environment) and, for OpenSubtitles, an account
-  with an API key (`video-cleaner auth`)
+- For subtitles: `ffsubsync` and the Silero speech detector in `faster-whisper` (both installed
+  with the environment) and, for OpenSubtitles, an account with an API key (`video-cleaner auth`)
 
 ## Development
 

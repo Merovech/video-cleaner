@@ -23,11 +23,14 @@ locked dependencies (`uv sync --frozen`), installs ffmpeg (`Gyan.FFmpeg`) and MK
 with `icacls`, and finally runs `video-cleaner doctor`. Pass `-SkipTools` to skip the winget
 installs.
 
-The locked dependencies include `ffsubsync` (subtitle alignment) and `keyring` (credential
-storage). Nothing extra is needed for them on Windows: `uv.lock` has prebuilt wheels for every
-compiled dependency on Python 3.12 (the two pure-Python ones without a wheel, `auditok` and `srt`,
-are built by `uv` from source), and `ffsubsync` finds `ffmpeg` because the tool puts the folder
-of the `ffmpeg` it located on the `PATH` of the aligner it starts.
+The locked dependencies include `ffsubsync` (subtitle alignment), `faster-whisper` (for the
+Silero speech detector that comes inside it, used to time subtitles) and `keyring` (credential
+storage). The speech detector and the packages it brings add about 230 MB installed on Windows; its
+model is part of the package, so nothing is downloaded when it runs. Nothing extra is needed for
+them on Windows: `uv.lock` has prebuilt wheels for every compiled dependency on Python 3.12 (the
+two pure-Python ones without a wheel, `auditok` and `srt`, are built by `uv` from source), and
+`ffsubsync` finds `ffmpeg` because the tool puts the folder of the `ffmpeg` it located on the
+`PATH` of the aligner it starts.
 
 Edit `%LOCALAPPDATA%\video-cleaner\config.toml` before the first run (at least `library_root`,
 `scratch_dir` and `completed_dir`), then rerun `uv run video-cleaner doctor`. To use OpenSubtitles
@@ -73,9 +76,9 @@ activated virtual environment). `--help` works on every command.
 | `run [--until HH:MM] [--max-hours N] [--path X] [--include-unresolved]` | Executes the acknowledged plan, one encode at a time, biggest expected saving first. Stops cleanly after the current file at `--until` or after `--max-hours`; rerunning resumes. Only one `run` or `calibrate` runs at a time. A queued file whose subtitle is still `wanted` is skipped (the summary says how many); `--include-unresolved` runs those files too, without a subtitle, and a file delivered that way is never looked up afterwards (see [Statuses](#statuses)). A file whose subtitle was found after the run started is also left for the next run (the summary says so; `plan` and `plan --ack` first). |
 | `status` | Shows the number of files per status, how many files wait on subtitles, whether the plan is acknowledged (and still matches) and the calibration approved, and the last 10 events. |
 | `auth [--status] [--clear]` | Stores the OpenSubtitles API key, username and password. It prompts for the three values with hidden input (no value is accepted as an option or an argument), keeps them in the Windows Credential Manager through `keyring` (or, when the system has no usable keyring, or only a `keyrings.alt` backend, one named as plain text, or a chain containing one, in `%LOCALAPPDATA%\video-cleaner\credentials.json`, which only your user can open) and forgets the cached login token. `--status` prints one `[ OK ]` / `[WARN]` line per name saying whether it is set, never a value. `--clear` deletes all four stored names. A store that cannot be read or written gives a `[FAIL]` line naming the kind of error (never a value) and exit code 2. `VC_OPENSUBTITLES_API_KEY`, `VC_OPENSUBTITLES_USERNAME` and `VC_OPENSUBTITLES_PASSWORD` override what is stored. `--status` and `--clear` together are refused. Takes `--config`. Without stored credentials `subs resolve` still uses sidecar files and your local folders and leaves the other files `wanted`. |
-| `subs resolve [--limit N] [--until HH:MM] [--path X]` | Looks up a subtitle for every file whose subtitle is `wanted` (sidecar, local folders, then OpenSubtitles; see [Where subtitles come from](#where-subtitles-come-from)), biggest expected saving first, under its own lock (only one at a time). `--limit N` attempts at most N files this time; `--until HH:MM` starts no new file after that time of day (it rolls to tomorrow when the time has passed); `--path X` only looks at that file or folder (a part of a multi-part film selects the film). At the start it checks that the cached file of every found subtitle (of files no run has delivered, is working on or has decided on, and within `--path`) is still there and unchanged, and sends a missing or changed one back to `wanted` (see [The cache](#the-cache)). It prints one line per file, then `Subtitles: found N, unavailable N, deferred N (allowance), skipped N`, then `Finished` or `Stopped: <reason>`. Running out of the day's allowance, `--limit`, `--until` and Ctrl+C are normal stops; exit code 1 means a problem to fix (the cache folder is not writable or overlaps a video, or OpenSubtitles failed for three files in a row); 2 a refusal, before anything is looked up (no state database, another `subs resolve` active, a bad option or setting, a cache folder that overlaps the library, a credential store that cannot be read, ffmpeg, ffprobe or mkvmerge not found, or ffsubsync not usable: it is started with `--help` first, with or without credentials, so a broken install costs no download); 130 Ctrl+C. Takes `--config`, `-v`, `-q`, `--log-file` and `--progress` like `run`. |
+| `subs resolve [--limit N] [--until HH:MM] [--path X]` | Looks up a subtitle for every file whose subtitle is `wanted` (sidecar, local folders, then OpenSubtitles; see [Where subtitles come from](#where-subtitles-come-from)), biggest expected saving first, under its own lock (only one at a time). `--limit N` attempts at most N files this time; `--until HH:MM` starts no new file after that time of day (it rolls to tomorrow when the time has passed); `--path X` only looks at that file or folder (a part of a multi-part film selects the film). At the start it checks that the cached file of every found subtitle (of files no run has delivered, is working on or has decided on, and within `--path`) is still there and unchanged, and sends a missing or changed one back to `wanted` (see [The cache](#the-cache)). A film with a candidate to check has its audio read first, unless its speech data is already saved (see [Where subtitles come from](#where-subtitles-come-from)). It prints one line per file, then `Subtitles: found N, unavailable N, deferred N (allowance), skipped N`, then `Finished` or `Stopped: <reason>`. Running out of the day's allowance, `--limit`, `--until` and Ctrl+C are normal stops; exit code 1 means a problem to fix (the cache folder is not writable, has too little room for reading a film's audio or overlaps a video, or OpenSubtitles failed for three files in a row); 2 a refusal, before anything is looked up (no state database, another `subs resolve` active, a bad option or setting, a cache folder that overlaps the library, a credential store that cannot be read, ffmpeg, ffprobe or mkvmerge not found, or ffsubsync or the speech detector not usable: ffsubsync is started with `--help` and the detector with `--check` (it loads its model) first, with or without credentials, so a broken install reads no audio and costs no download); 130 Ctrl+C. Takes `--config`, `-v`, `-q`, `--log-file` and `--progress` like `run`. |
 | `subs status` | Shows the number of subtitle records per status, the OpenSubtitles downloads left and when they renew (UTC), the files waiting on subtitles and how many wanted subtitles are not looked up because a run has delivered, is working on or has decided on the file. It reads the database only: it does not look at the cache folder. Takes `--config`. |
-| `subs retry --path X` | Makes the `unavailable` or `unclear` subtitle of file `X` (or of any part of a multi-part film) `wanted` again, forgetting which candidates were tried and resetting the per-file download count, so the next `subs resolve` starts afresh. It says how many of the remembered candidates are still kept in the cache and are re-checked without a download; it does not look anything up itself. Any other status, or a path with no surveyed file or no subtitle record, is refused (exit code 1, nothing changed); no state database or a configuration error is exit code 2. Takes `--config`. |
+| `subs retry --path X` | Makes the `unavailable` or `unclear` subtitle of file `X` (or of any part of a multi-part film) `wanted` again, forgetting which candidates were tried, resetting the per-file download count and deleting the film's saved speech data, so the next `subs resolve` starts afresh and reads the audio again. It says how many of the remembered candidates are still kept in the cache and are re-checked without a download; it does not look anything up itself. Any other status, or a path with no surveyed file or no subtitle record, is refused (exit code 1, nothing changed); no state database or a configuration error is exit code 2. Takes `--config`. |
 | `report [--output FILE]` | Writes the results so far to `report.csv` beside the state database (or `FILE`) and prints a summary, including how many subtitles were added and, for every manifest entry, whether its original(s) are still unchanged (run it before overwriting originals). `report.csv` and `manifest.csv` have a `subtitle` column: the track title of the subtitle muxed in (`English (OpenSubtitles)`, `English (local file)` or `English (sidecar)`), empty when none was added. |
 
 **Current state:** every command works, including the subtitle commands (`auth`,
@@ -120,7 +123,10 @@ resolve` and `subs retry` have their own meanings for 1 and 2; they are listed i
 `doctor` checks: Python 3.11 or 3.12; ffmpeg found and built with `libx265` and `libvmaf`
 (`hevc_nvenc` is informational); ffprobe and mkvmerge found; `ffsubsync` runs
 (`python -m ffsubsync.ffsubsync --help` with this Python, started the way the aligner is, from a folder of its own; required, and a failure says to run
-`uv sync` or `uv pip install ffsubsync`); an NVIDIA GPU visible
+`uv sync` or `uv pip install ffsubsync`); the speech detector loads its model
+(`python -P -m video_cleaner.subtitles.vad_worker --check`, started with the detector's
+environment, from a folder of its own, within 60 s; required, and a failure other than a timeout
+says to run `uv sync`); an NVIDIA GPU visible
 (informational); free space on the scratch drive at least `scratch_cap_bytes`; `library_root`
 readable; the state database, log folder, subtitle cache, `completed_dir` and `scratch_dir` neither
 inside the library nor containing it ("library overlap"); `completed_dir` and `scratch_dir` writable
@@ -241,8 +247,8 @@ candidate that passes the checks below:
    `Movie (2010).en.srt`). At most three are looked at, regular files only. It is only read.
 2. **Your local folders** (`local_subtitle_dirs`, below).
 3. **OpenSubtitles**, with the stored credentials: first a search by the video's movie hash (a hit
-   says the subtitle was made for this very file), and only when that gives nothing usable a
-   search by title and year. Machine translations are left out. A result is skipped without a
+   says the subtitle was uploaded for this very file; its timing is checked like any other), and
+   only when that gives nothing usable a search by title and year. Machine translations are left out. A result is skipped without a
    download when it is marked foreign parts only, was tried before, or (unless it is a hash match)
    does not match the file's title and year. A file whose name reads as a TV episode is searched
    by hash only. A multi-part film is not looked up at all (see `unclear`).
@@ -265,13 +271,57 @@ candidate that passes the checks below:
    the title and year, and the language, never the file name. A file named only `Title (2010).mkv`
    has no tags, so rule 4 changes nothing for it.
 
-Every candidate, wherever it comes from, goes through the same checks: it must be plain-text
-subtitles (SRT, WebVTT or ASS/SSA, recognised by content), at most `subtitle_max_bytes` and at
-least `subtitle_min_cues` cues, and its text must look English. Then `ffsubsync` aligns it to the
-video's first audio track (a hash-exact match is not aligned), and the aligned result is checked
-again: still English, at least 95% of the cues kept, and not longer than the video allows (10% plus
-two minutes). A doubtful candidate is rejected: a wrong subtitle is worse than none. What is kept
-is always the tool's own plain SRT version of the accepted subtitle, never the file as received.
+Every candidate, wherever it comes from (a hash match included), goes through the same checks: it
+must be plain-text subtitles (SRT, WebVTT or ASS/SSA, recognised by content), at most
+`subtitle_max_bytes` and at least `subtitle_min_cues` cues, and its text must look English. Then
+`ffsubsync` aligns it to the film's speech data and the aligned timing is checked against that same
+data (both below). The aligned result is read back and checked again: still English, at least 95%
+of the cues kept, and not longer than the video allows (10% plus two minutes). A doubtful candidate
+is rejected: a wrong subtitle is worse than none. What is kept is always the tool's own plain SRT
+version of the accepted subtitle, never the file as received.
+
+**Speech data** says where in the film someone is speaking. It is made when the film's first
+candidate is about to be aligned (for an OpenSubtitles candidate, before the download), saved in the
+[cache](#the-cache) and used for every candidate of that film.
+
+- ffmpeg writes the video's first audio track to a temporary 16 kHz mono WAV, on the video's
+  timeline (audio that starts late or has a hole gets silence there). It takes the front centre
+  channel, where the dialogue is, when the track's channel layout name has one among other channels
+  (`3.0`, `4.0`, `5.1`, `7.1` and the like); otherwise (mono, stereo, `2.1`, `quad`, no layout
+  reported) all channels mixed to one, called the downmix below. When the centre channel has speech
+  in under 1% of the film, the audio is read once more as a downmix. This reads through the whole
+  video, from the library, read-only.
+- The Silero voice detector (the model inside `faster-whisper`, run on the CPU, in a process of its
+  own) listens to the WAV.
+- The data is usable only if it covers at least 98% of the video's duration and has speech in at
+  least 1% of it. A video with no audio track, or one whose audio ffmpeg read without reporting an
+  error but which fails that rule, becomes `unavailable` (`timing cannot be checked: ...`). A read
+  or a detection that fails leaves the file `wanted` (see [Statuses](#statuses)).
+
+**Alignment.** `ffsubsync` gets the speech data as its reference (it does no voice detection of its
+own) and finds a shift and, if needed, a frame-rate change. The alignment is rejected when it fails,
+reports no usable numbers, shifts by more than `align_max_offset_s` (or lands on that limit) or
+changes the frame rate by more than `align_scale_tolerance`. Its score is not used.
+
+**Timing check.** `ffsubsync` returns a best fit even for another film's subtitle or one made for a
+different cut, so the aligned cues are then compared with the speech data, as they are (no further
+search for a better timing; a cue counts for at most 10 s).
+
+- The correlation (Pearson) of "someone is speaking" with "a cue is shown" must be at least
+  `align_min_correlation`.
+- The film is cut into 6 equal parts. A part with at least 5 s of cue time is readable: the tool
+  finds the shift of up to 60 s either way that fits that part best. The part agrees when that
+  shift is at most 1 s. It dissents when the shift is over 1 s and clearly the best one (at least
+  1.2 times as strong as any more than 3 s away from it). At least 4 parts must be readable and
+  none may dissent.
+- How many readable parts must agree depends on the audio listened to: with the centre channel all
+  but at most one, with the downmix (music and effects are mixed in) all of them.
+- A part with less than 5 s of cue time is accepted only if it has speech in under 2% of it (a
+  stretch without dialogue); otherwise the subtitle lacks lines where people talk and is rejected.
+
+The run log has the reason for every rejection by the alignment or the timing check, and for every
+accepted alignment the offset, frame-rate scale, correlation, parts agreeing, empty and dissenting,
+and the audio source (`centre channel` or `downmix`).
 
 **Local folders.** Put subtitles you already have in one or more folders and list them:
 
@@ -314,10 +364,10 @@ them):
 
 | Status | Meaning | What you do |
 |---|---|---|
-| `wanted` | No English subtitle in the file; the lookup has not finished. Also the state of a file whose lookup stopped early: no credentials, login refused, allowance spent, OpenSubtitles failing, cache folder not writable. Its reason says which. | Run `subs resolve`; `auth` if credentials are missing. A queued `wanted` file is deferred by `run` unless you pass `--include-unresolved`; a file delivered that way is never looked up afterwards (`subs resolve` skips it and `subs status` counts it as already delivered, `plan --retry` refuses a completed file), so it only gets a subtitle after you have replaced the original with the result and surveyed again. |
+| `wanted` | No English subtitle in the file; the lookup has not finished. Also the state of a file whose lookup stopped early: no credentials, login refused, allowance spent, OpenSubtitles failing, cache folder not writable or too full for the audio, or the audio could not be read or listened to this time (`the audio could not be read: ...`; counted as skipped, and the job goes on). Its reason says which. A film whose audio read keeps failing stays `wanted` and is read again on each `subs resolve` that has a candidate for it. | Run `subs resolve`; `auth` if credentials are missing; for a read that keeps failing, look in the run log. A queued `wanted` file is deferred by `run` unless you pass `--include-unresolved`; a file delivered that way is never looked up afterwards (`subs resolve` skips it and `subs status` counts it as already delivered, `plan --retry` refuses a completed file), so it only gets a subtitle after you have replaced the original with the result and surveyed again. |
 | `found` | A subtitle was accepted and is in the cache. The file is planned as a remux (or an encode) that adds it. | Review the plan, `plan --ack`, `run`. |
 | `not_needed` | The file has a full English track. Nothing is added. | Nothing. |
-| `unavailable` | The lookup finished and nothing passed. The reason says what each source did, and a file that used up `subtitle_candidates_per_file` downloads says so. The file is not retried by itself and a re-survey keeps the status. | Nothing, if you can do without: the file is encoded or left alone as planned, with no subtitle. To try again put a subtitle beside the video or in a local folder, or loosen an alignment setting (`align_max_offset_s`, `align_scale_tolerance`, or `align_min_score` if you raised it), then `subs retry --path` and `subs resolve`. |
+| `unavailable` | The lookup finished and nothing passed, or the film's timing cannot be checked (`timing cannot be checked: ...`: no audio track, audio covering under 98% of the video, or speech in under 1% of it). Otherwise the reason says what each source did, and a file that used up `subtitle_candidates_per_file` downloads says so. The file is not retried by itself and a re-survey keeps the status. | Nothing, if you can do without: the file is encoded or left alone as planned, with no subtitle. To try again put a subtitle beside the video or in a local folder, or loosen an alignment setting (`align_max_offset_s`, `align_scale_tolerance` or `align_min_correlation`; the other rules of the timing check are fixed), then `subs retry --path` and `subs resolve`. Neither helps a film whose timing cannot be checked. |
 | `unclear` | The tool cannot tell whether the file needs one: a subtitle track tagged `und` or with no language tag, English only as closed captions, or a multi-part film. | See below. |
 
 A track tagged **`und`**, or with no language tag at all, flags the file (unless the file has an
@@ -344,6 +394,8 @@ OpenSubtitles limits downloads: 20 a day on a free account at the time of writin
 whatever allowance the service reports). A download counts against it when the request reaches the service, whether or
 not the subtitle is then accepted; a download that fails in a way that may have reached the
 service is counted too.
+No download is spent on a film whose audio cannot be used: its speech data is made before the first
+download, and when that fails nothing is downloaded.
 `subs resolve` checks the stored allowance before every file and stops as soon as it is used up
 (`Stopped: quota exhausted until YYYY-MM-DD HH:MM UTC`); the files not reached stay `wanted` and the next day's
 `subs resolve` resumes with them. `subs status` shows the downloads left and when they renew. The
@@ -353,10 +405,10 @@ never taken to be more than an hour past the next midnight UTC).
 Besides the daily allowance each file has its own cap: `subtitle_candidates_per_file` (default 3)
 downloads in total, counted across days. A file that reaches it becomes `unavailable` with the reason
 "per-file download limit (N) reached"; `subs retry` resets the count and forgets which candidates
-were tried. A download rejected at or after the alignment (its score, offset or frame-rate scale,
-too little speech, too few cues kept, or its length) is kept on disk as a `.dl.srt` file, so after
-changing an alignment setting and `subs retry` it is checked again without a new download; the
-retry message says how many are kept. A download rejected for its content (not English, not a subtitle) is not kept.
+were tried. A download rejected at or after the alignment (`ffsubsync` failing, its offset or
+frame-rate scale, the timing check, too few cues kept, or its length) is kept on disk as a `.dl.srt`
+file, so after changing an alignment setting and `subs retry` it is checked again without a new
+download; the retry message says how many are kept. A download rejected for its content (not English, not a subtitle) is not kept.
 
 A refused login (wrong credentials, key revoked) turns OpenSubtitles off for the rest of that
 `subs resolve` only: sidecar and local files are still used, the other files stay `wanted` with
@@ -390,14 +442,18 @@ a folder that should be on a local drive (not enforced) and must not be inside t
 contain it, or overlap a video. File names are
 `<key>-<source>-<id>.srt`: `<key>` is 16 hex digits made from the video's path, size and
 modification time, `<source>` is `sidecar`, `local` or `opensubtitles`, and `<id>` is 12 hex
-digits taken from the subtitle's text (sidecar and local) or the OpenSubtitles file number. Other
-files you may see there:
+digits taken from the subtitle's text (sidecar and local) or the OpenSubtitles file number.
+
+Reading a film's audio needs room in this folder for the temporary WAV, about 115 MB per hour of
+film, plus a 200 MB margin. Without it the job stops, as for a folder that cannot be written
+(`... cannot be written (OSError)`). Other files you may see there:
 
 | Name | What it is |
 |---|---|
 | `*.dl.srt` | A copy of a candidate while it is aligned (any source), or an OpenSubtitles download kept after a rejection at or after the alignment (see [Quota](#quota)), so a retry can check it again for free. The accepted candidate's copy is removed; other kept downloads of the video stay (at most `subtitle_candidates_per_file` are kept, the oldest removed when another is added) until you delete them. |
 | `*.aligned.srt` | The aligner's output; removed after use. |
-| `.align-*` (folders) | `ffsubsync` work folders; removed after each alignment, and any a killed run left are swept at the start of `subs resolve`. Only folders that hold this tool's marker file (`.video-cleaner-align`) are swept, so an `.align-*` folder of another tool in the same place is left alone. |
+| `<key>-speech.npz` | A film's speech data, about 45 kB per hour of film, saved when it is usable so that the audio is read once. `subs retry` deletes it; the tool does not otherwise. You may delete it: the audio is read again when a candidate needs it. |
+| `.align-*` (folders) | Work folders of an alignment or an audio read (the temporary WAV, about 115 MB per hour of film); removed afterwards, and any a killed run left are swept at the start of `subs resolve`. Only folders that hold this tool's marker file (`.video-cleaner-align`) are swept, so an `.align-*` folder of another tool in the same place is left alone. |
 
 The tool never deletes a finished `.srt` itself, not even when the video it belongs to has been
 replaced or removed; clean those up yourself when you no longer need them. It is safe to delete
@@ -421,17 +477,32 @@ until one of those two commands has noticed.
   to the state database, the logs (every credential the tool loads is masked in log lines and in
   tool output; the messages the tool prints itself contain none by construction), the plan and
   report files, or a command line: `auth` reads them with hidden input. Every program the tool
-  starts (ffmpeg, ffprobe, mkvmerge, ffsubsync, and the `--help` check of ffsubsync that `doctor`
-  and `subs resolve` make) is started without any `VC_OPENSUBTITLES_*` variable or any variable
-  whose name contains `API_KEY`, `PASSWORD`, `TOKEN` or `SECRET`.
+  starts (ffmpeg, ffprobe, mkvmerge, ffsubsync, the speech detector, and the start-up checks of the
+  last two, `--help` and `--check`, that `doctor` and `subs resolve` make) is started without any
+  `VC_OPENSUBTITLES_*` variable or any variable whose name contains `API_KEY`, `PASSWORD`, `TOKEN`
+  or `SECRET`.
+- The speech detector is a child process of its own (`video_cleaner.subtitles.vad_worker`, run
+  with `-P`), so a crash or a hang in it does not take the job along, and it has a time limit. Its
+  start-up check is the same program with `--check`. Both get the filtered environment above plus
+  `HF_HUB_OFFLINE=1` and `ORT_DISABLE_TELEMETRY=1`. The model is a file inside the `faster-whisper`
+  package, so nothing is downloaded, and the tool's code in the detector makes no network request
+  (a test checks that its Python code attempts no connection; it cannot see native code). The tool
+  sends no audio or speech data anywhere.
+- `onnxruntime`, which runs the model, has Microsoft usage telemetry on by default. The tool sets
+  `ORT_DISABLE_TELEMETRY=1` for the detector process and calls `disable_telemetry_events()`. On
+  Linux builds the variable stops the built-in uploader (the vendor's statement, not verified
+  here). The Windows wheel inspected (1.32.0) writes events to Windows' own event tracing instead,
+  which the variable does not control: only non-essential events can be suppressed, a start-up
+  event may still be written, and whether Windows sends anything follows the machine's
+  diagnostic-data setting.
 - Subtitles are untrusted input. Their size is checked before anything is decoded, only plain-text
   formats are read (nothing is evaluated), formatting is stripped and the result is written as the
   tool's own SRT, and no name or text from a server or a subtitle ever becomes part of a path
   or a command line (cache names are built from a hash and a number). File names, tool output and
   server text are shown on the console and in the logs with control, bidi and zero-width
   characters escaped.
-- The tool talks only to the domain in `opensubtitles_domain` (default `opensubtitles.com`) and
-  its subdomains, over HTTPS, with a size cap on every reply. Each network operation has a
+- The tool's own requests go only to the domain in `opensubtitles_domain` (default
+  `opensubtitles.com`) and its subdomains (for `onnxruntime`'s telemetry see above), over HTTPS, with a size cap on every reply. Each network operation has a
   timeout and a reply body has an overall limit of 120 s; name resolution (DNS) has no timeout of
   its own, and the connection and header phase is bounded only per operation. A login reply, a
   download link or a redirect that names any other domain is refused, so your credentials cannot
@@ -448,17 +519,19 @@ until one of those two commands has noticed.
 - A multi-part film gets no lookup (`unclear`).
 - There is no speech-to-text fallback (Whisper) yet: a file whose status ends `unavailable` stays
   without a subtitle.
-- English only: the language checks, the matching of embedded tracks and the alignment assume
-  English (see `subtitle_language`).
-- The alignment listens to the video's first audio track.
-- `align_min_score` (default `0`, so only a score of zero or less is refused) is a starting value.
-  Tune it against your own library: the run log (at its default `DEBUG` level) has the offset,
-  frame-rate scale and score of every alignment and the reason for every rejection.
-  `forced_full_cues_per_hour` (default `150`) comes from measurements of one library: forced
+- English only: the language checks and the matching of embedded tracks assume English (see
+  `subtitle_language`).
+- Only the video's first audio track is listened to; when a candidate fails, no other track or
+  channel is tried.
+- The timing check's thresholds were chosen on a small set of real films with simulated bad
+  subtitles. Audio in other languages than English is as good as untested.
+- A subtitle that lacks its beginning or end is rejected only when the missing part has speech or
+  is large. In trials with simulated cases some that lacked a sixth of the film passed, and a few
+  that lacked a quarter.
+- A subtitle made for a different cut of the film is not repaired.
+- `forced_full_cues_per_hour` (default `150`) comes from measurements of one library: forced
   tracks of signs and foreign dialogue stayed under about 100 cues per hour, a silent film's
   intertitles reached about 185, and spoken dialogue 300 or more.
-- A hash-exact OpenSubtitles match is not aligned, since the service says it was made for this
-  file; the length check still applies to it.
 - A download that was counted but whose link fetch still fails after its retries is not tried
   again later: it costs one download and the candidate is remembered as tried.
 - ffprobe, mkvmerge and the verification have no time limit, so a crafted file that makes one of
@@ -477,7 +550,8 @@ as `%LOCALAPPDATA%` are not expanded inside the file, so a path override is writ
 (for example `state_db = 'C:\Users\you\AppData\Local\video-cleaner\state.db'`).
 
 `config.example.toml` holds only the three required paths; every other setting below is optional
-and has the default shown.
+and has the default shown. `align_min_score`, a setting of earlier versions, no longer exists: a
+config file that still has it is refused as an unknown key.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -503,14 +577,14 @@ and has the default shown.
 | `forced_full_cues_per_hour` | `150.0` | Cues per hour of video at or above which an English text track marked forced counts as a full subtitle rather than forced-only (more than 0). Tune it if your library has forced tracks with long foreign-language stretches. |
 | `align_max_offset_s` | `120.0` | Largest shift in seconds the alignment may apply to a subtitle; an alignment that lands on this limit (within 0.05 s) is rejected as a cut-off search. |
 | `align_scale_tolerance` | `0.05` | Largest frame-rate change the alignment may apply (the scale factor may differ from 1 by this fraction, `0` to below `1`). |
-| `align_min_score` | `0.0` | Lowest alignment score accepted (not negative). `0` sets no minimum, but a score of zero or less is always refused. A starting value; raise it after reviewing the scores in the first run logs. |
+| `align_min_correlation` | `0.25` | Lowest correlation between the film's speech and the aligned cues that the timing check accepts (`0` to below `1`). On the films it was measured on, the lowest correct subtitle gave 0.31 and the highest of another film 0.15. |
 | `subtitle_max_bytes` | `2000000` | A subtitle larger than this (a download, a sidecar, a local file, the aligner's output) is rejected; larger local files are not indexed. |
 | `subtitle_min_cues` | `20` | A subtitle with fewer cues is rejected (`0` or more). |
 | `subtitle_candidates_per_file` | `3` | How many OpenSubtitles downloads one video may use in total, across lookups (`subs retry` resets the count). |
 | `opensubtitles_domain` | `opensubtitles.com` | The service's domain. The credentials and every download go only to this domain and its subdomains; a login reply, a download link or a redirect that names another domain is refused. Change it only if the service moves, and only to a domain you trust: it is the trust boundary. Two or more DNS labels, no scheme, port or path. |
 | `opensubtitles_api_host` | `api.opensubtitles.com` | The API host used for the login. Must be `opensubtitles_domain` or a host under it, so changing the domain means changing this too. |
 | `opensubtitles_api_path` | `/api/v1` | Path prefix of the API on that host (no query, no `..`). |
-| `subtitle_language` | `en` | Language code asked of the service and accepted in its results (`en`, `pt-br`, ...). Matching of embedded tracks and local files, and the alignment, are still written for English. |
+| `subtitle_language` | `en` | Language code asked of the service and accepted in its results (`en`, `pt-br`, ...). Matching of embedded tracks and local files is still written for English, and the timing check was measured on it. |
 
 ## Logs
 
@@ -527,21 +601,30 @@ zips yourself when you no longer need them. Other files in the folder are never 
 ## Third-party licences
 
 video-cleaner itself is MIT. It runs on these Python packages, with the licences their package
-metadata declares (read from the packages installed on Windows with Python 3.11, at the versions `uv.lock` pins for it; this is a
-summary, not legal advice):
+metadata declares (read from the packages installed on Windows, at the versions `uv.lock` pins;
+where it pins another version of `av`, `numpy` or `pysubs2` for Python 3.11, both versions declare
+the same;
+this is a summary, not legal advice):
 
 | Package | Licence | Note |
 |---|---|---|
-| `typer`, `rich`, `keyring`, `ffsubsync` | MIT | Direct dependencies. |
+| `typer`, `rich`, `keyring`, `ffsubsync`, `faster-whisper` | MIT | Direct dependencies. |
+| `numpy` | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | Direct dependency. The Windows wheel bundles OpenBLAS and LAPACK (BSD) and the GCC runtime library (GPL-3.0-or-later with the GCC runtime library exception, which permits this use). |
 | `guessit` | LGPL-3.0-or-later | Direct dependency, **copyleft**. Used unmodified as a library (it reads titles and years out of file names); `uv sync` installs it from PyPI, nothing is copied into this repository. |
-| `auditok` | GPL-3.0 | **Copyleft.** Installed because `ffsubsync` depends on it, but `ffsubsync` imports it only when run with an auditok voice detector; the tool always starts it with `--vad webrtc`, so it is never loaded. |
+| `auditok` | GPL-3.0 | **Copyleft.** Installed because `ffsubsync` depends on it, but `ffsubsync` imports it only when run with an auditok voice detector; the tool gives it speech data, so it runs no voice detector and `auditok` is never loaded. |
 | `faust-cchardet` | MPL-1.1 OR GPL-2.0-or-later OR LGPL-2.1-or-later | **Copyleft** (a choice of licences). Installed by `ffsubsync`, unmodified. |
-| `tqdm` | MPL-2.0 AND MIT | **Weak copyleft** (file-level). Installed by `ffsubsync`, unmodified. |
-| `numpy` | BSD-3-Clause | Installed by `ffsubsync`. The Windows wheel bundles OpenBLAS and LAPACK (BSD) and the GCC runtime library (GPL-3.0-or-later with the GCC runtime library exception, which permits this use). |
+| `tqdm` | MPL-2.0 AND MIT | **Weak copyleft** (file-level). Installed by `ffsubsync`, `faster-whisper` and `huggingface-hub`, unmodified. |
+| `av` | BSD-3-Clause | Its wheels bundle FFmpeg libraries including `libx264` and `libx265`, which are **GPL**. Installed because `faster-whisper` requires it; loaded only in the speech detector's child process. |
+| `ctranslate2` | MIT | Installed by `faster-whisper`. The Windows wheel also bundles NVIDIA's cuDNN (`cudnn64_9.dll`) and Intel's OpenMP runtime (`libiomp5md.dll`), which are under their vendors' own terms. |
+| `onnxruntime` | MIT | Installed by `faster-whisper`; runs the Silero model (telemetry: see [Security and privacy](#security-and-privacy)). |
+| `tokenizers`, `huggingface-hub`, `hf-xet`, `flatbuffers` | Apache-2.0 (`tokenizers` states no version) | Installed with `faster-whisper`. |
+| `click`, `fsspec`, `httpx2`, `httpcore2`, `protobuf` | BSD-3-Clause | Installed with `faster-whisper`. |
+| `anyio`, `h11`, `truststore` | MIT | Installed with `faster-whisper`. |
 
-The other packages in `uv.lock` declare MIT, BSD, Apache-2.0, ISC, PSF-2.0 or 0BSD licences. Those
-that only other platforms install (the Linux keyring support: `secretstorage`, `jeepney`,
-`cryptography`, `cffi`, `pycparser`) were not checked.
+The other packages in `uv.lock` declare MIT, BSD, Apache-2.0, ISC, PSF-2.0 or 0BSD licences,
+except `certifi` and `pathspec` (MPL-2.0), which only the development tools install. Those that only
+other platforms install (the Linux keyring support: `secretstorage`, `jeepney`, `cryptography`,
+`cffi`, `pycparser`; and `httpx2-jsfetch`, for WebAssembly) were not checked.
 
 ffmpeg, ffprobe and MKVToolNix are separate programs that the tool starts as processes. It does
 not bundle, link or modify them (`setup.ps1` installs them with winget); the licence of the build
