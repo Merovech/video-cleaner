@@ -20,6 +20,7 @@ import math
 import shutil
 import sys
 import zipfile
+from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,14 @@ from video_cleaner.config import Settings
 from video_cleaner.logging_setup import printable
 from video_cleaner.probe import MediaInfo
 from video_cleaner.progress import Reporter, parse_ffmpeg_progress
-from video_cleaner.subtitles.align import log_excerpt, read_log, work_folder
+from video_cleaner.subtitles.align import (
+    ProbeResult,
+    ProbeRunner,
+    log_excerpt,
+    probe_command,
+    read_log,
+    work_folder,
+)
 from video_cleaner.subtitles.models import AudioSource, SpeechData
 from video_cleaner.subtitles.timing import FRAMES_PER_S
 from video_cleaner.tools import (
@@ -58,6 +66,8 @@ SPACE_MARGIN_BYTES = 200_000_000
 #: The read may go over the network; an hour is far past any healthy run.
 READ_TIMEOUT_S = 3600.0
 DETECT_TIMEOUT_S = 1800.0
+#: How long the `--check` probe may take; it only loads the model.
+DETECTOR_PROBE_TIMEOUT_S = 60.0
 #: Of the cache file. It covers the model, the threshold, the resampling and the filter chains:
 #: a change to any of them needs a new number, so that saved data is made again.
 SPEECH_VERSION = 1
@@ -141,6 +151,24 @@ def detector_command() -> list[str]:
         ("-P",),
         ("-m", "video_cleaner.subtitles.vad_worker"),
     )
+
+
+def detector_environ(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The detector's environment: `filtered_environ` of *environ*, and told to stay offline."""
+    # The detector uses no network: neither the model's library nor its runtime may try.
+    return {**filtered_environ(environ), "HF_HUB_OFFLINE": "1", "ORT_DISABLE_TELEMETRY": "1"}
+
+
+def probe_detector(
+    run: ProbeRunner | None = None, environ: Mapping[str, str] | None = None
+) -> ProbeResult:
+    """Start the detector with ``--check`` (it loads the model) and say whether it could.
+
+    A broken install would otherwise only show after a film's audio had been read. The child gets
+    the environment of a real detection. *run* is replaceable for tests.
+    """
+    cmd = [*detector_command(), "--check"]
+    return probe_command(cmd, run, detector_environ(environ), DETECTOR_PROBE_TIMEOUT_S)
 
 
 def save_speech(path: Path, data: SpeechData) -> None:
@@ -280,8 +308,6 @@ def _detect(
     out = wav.with_suffix(".npy")
     log_path = wav.with_suffix(".detector.log")
     label = f"detect speech in {printable(info.path.name, _LABEL_CHARS)}"
-    # The detector uses no network: neither the model's library nor its runtime may try.
-    env = {**filtered_environ(), "HF_HUB_OFFLINE": "1", "ORT_DISABLE_TELEMETRY": "1"}
     reporter.stage(label)
     try:
         run_tool(
@@ -291,7 +317,7 @@ def _detect(
             heartbeat_s=settings.heartbeat_s,
             stderr_log=log_path,
             cwd=wav.parent,
-            env=env,
+            env=detector_environ(),
             timeout_s=DETECT_TIMEOUT_S,
             check=True,
         )

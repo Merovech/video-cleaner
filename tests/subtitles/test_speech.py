@@ -7,12 +7,13 @@ import io
 import logging
 import shutil
 import struct
+import subprocess
 import sys
 import tracemalloc
 import wave
 import zipfile
 from collections import namedtuple
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,7 @@ from video_cleaner.subtitles.speech import (
     detector_command,
     get_speech,
     load_speech,
+    probe_detector,
     save_speech,
 )
 from video_cleaner.tools import (
@@ -879,3 +881,82 @@ def test_the_centre_channel_is_read_as_plain_pcm(
     assert len(samples) / 16_000 == pytest.approx(6.0, abs=0.1)
     assert loudness(samples, 0.5, 2.5) > 0.2
     assert loudness(samples, 3.5, 5.5) < 0.01
+
+
+# --- the start-up probe of the detector ----------------------------------------------------------
+
+
+class ProbeRun:
+    def __init__(self, outcome: tuple[int, str] | BaseException = (0, "")) -> None:
+        self.outcome = outcome
+        self.calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def __call__(self, cmd: Sequence[str], env: Mapping[str, str]) -> tuple[int, str]:
+        self.calls.append((list(cmd), dict(env)))
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return self.outcome
+
+
+def test_the_probe_only_loads_the_model() -> None:
+    run = ProbeRun()
+    assert probe_detector(run, {"PATH": "p"}).ok is True
+    assert [cmd for cmd, _ in run.calls] == [[*detector_command(), "--check"]]
+
+
+def test_the_probe_child_gets_the_environment_the_detector_gets() -> None:
+    run = ProbeRun()
+    environ = {
+        "PATH": "p",
+        "HF_HUB_OFFLINE": "0",
+        "VC_OPENSUBTITLES_PASSWORD": "pw",
+        "SOME_SERVICE_TOKEN": "t",
+    }
+    probe_detector(run, environ)
+    ((_, env),) = run.calls
+    assert env == {"PATH": "p", "HF_HUB_OFFLINE": "1", "ORT_DISABLE_TELEMETRY": "1"}
+
+
+def test_the_probe_reports_why_the_detector_does_not_load() -> None:
+    result = probe_detector(ProbeRun((1, "ImportError: no onnxruntime\n")), {})
+    assert result.ok is False
+    assert result.timed_out is False
+    assert result.detail == "ImportError: no onnxruntime"
+
+
+def test_the_probe_gives_the_model_a_minute_to_load() -> None:
+    assert speech.DETECTOR_PROBE_TIMEOUT_S == 60.0
+    timeout = subprocess.TimeoutExpired([*detector_command(), "--check"], 60)
+    result = probe_detector(ProbeRun(timeout), {})
+    assert result.ok is False
+    assert result.timed_out is True
+    assert result.detail == "did not answer within 60 s"
+
+
+def test_the_default_probe_runs_in_a_fresh_empty_folder(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_run(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.update(kwargs)
+        seen["content"] = list(Path(kwargs["cwd"]).iterdir())
+        return subprocess.CompletedProcess(list(cmd), 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert probe_detector().ok is True
+    assert seen["timeout"] == 60.0
+    assert seen["env"]["HF_HUB_OFFLINE"] == "1"
+    assert seen["env"]["ORT_DISABLE_TELEMETRY"] == "1"
+    assert seen["content"] == []
+    assert Path(seen["cwd"]) != Path.cwd()
+    assert not Path(seen["cwd"]).exists()  # removed afterwards
+
+
+@pytest.mark.integration
+def test_the_real_detector_loads_even_beside_planted_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("numpy.py", "onnxruntime.py"):
+        (tmp_path / name).write_text("raise SystemExit(7)\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    result = probe_detector()
+    assert result.ok is True, result.detail

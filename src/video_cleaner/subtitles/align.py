@@ -27,6 +27,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -237,21 +238,48 @@ ProbeRunner = Callable[[Sequence[str], Mapping[str, str]], tuple[int, str]]
 
 @dataclass(frozen=True)
 class ProbeResult:
-    """Whether ffsubsync starts; *detail* says why not (a short line, never the command line)."""
+    """Whether a probed program starts; *detail* says why not (a short line, never the command
+    line)."""
 
     ok: bool
     detail: str
     timed_out: bool = False
 
 
-def _run_probe(cmd: Sequence[str], env: Mapping[str, str]) -> tuple[int, str]:
+def _run_probe(
+    cmd: Sequence[str], env: Mapping[str, str], timeout_s: float = PROBE_TIMEOUT_S
+) -> tuple[int, str]:
     """Run *cmd* (an argument list, no shell) with *env*; (exit code, stdout + stderr).
 
     It runs in a fresh empty folder, not in the caller's current one (which may be writable by
     others), and the folder is removed afterwards.
     """
     with tempfile.TemporaryDirectory(prefix="vc-probe-", ignore_cleanup_errors=True) as cwd:
-        return run_captured(cmd, PROBE_TIMEOUT_S, cwd=cwd, env=env)
+        return run_captured(cmd, timeout_s, cwd=cwd, env=env)
+
+
+def probe_command(
+    cmd: Sequence[str],
+    run: ProbeRunner | None,
+    environ: Mapping[str, str] | None,
+    timeout_s: float,
+) -> ProbeResult:
+    """Run *cmd*, which only has to start and exit, and say whether it did.
+
+    The child gets `filtered_environ` of *environ* (default: this process's). *run* is
+    replaceable for tests; by default *cmd* runs in a fresh empty folder for at most *timeout_s*.
+    """
+    runner = run or partial(_run_probe, timeout_s=timeout_s)
+    try:
+        code, output = runner(cmd, filtered_environ(environ))
+    except subprocess.TimeoutExpired:
+        return ProbeResult(False, f"did not answer within {timeout_s:g} s", timed_out=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return ProbeResult(False, f"{type(exc).__name__}: {exc}")
+    if code == 0:
+        return ProbeResult(True, "runs")
+    first = next((line.strip() for line in output.splitlines() if line.strip()), "")
+    return ProbeResult(False, first or f"exit {code}")
 
 
 def probe_ffsubsync(
@@ -268,16 +296,7 @@ def probe_ffsubsync(
         # Print the usage and exit: starts the program without touching any file.
         ("--help",),
     )
-    try:
-        code, output = (run or _run_probe)(cmd, filtered_environ(environ))
-    except subprocess.TimeoutExpired:
-        return ProbeResult(False, f"did not answer within {PROBE_TIMEOUT_S:g} s", timed_out=True)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return ProbeResult(False, f"{type(exc).__name__}: {exc}")
-    if code == 0:
-        return ProbeResult(True, "runs")
-    first = next((line.strip() for line in output.splitlines() if line.strip()), "")
-    return ProbeResult(False, first or f"exit {code}")
+    return probe_command(cmd, run, environ, PROBE_TIMEOUT_S)
 
 
 def _command(reference: Path, staged_in: Path, staged_out: Path, settings: Settings) -> list[str]:

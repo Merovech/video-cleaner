@@ -16,7 +16,7 @@ from video_cleaner.cli import app
 from video_cleaner.credentials import CredentialError
 from video_cleaner.instancelock import instance_lock, lock_path_for, subs_lock_path_for
 from video_cleaner.state import State, SubtitleRecord, SubtitleStatus
-from video_cleaner.subtitles import align
+from video_cleaner.subtitles import align, speech
 from video_cleaner.subtitles import job as job_module
 from video_cleaner.subtitles.job import (
     DEADLINE_REACHED,
@@ -80,6 +80,7 @@ def _no_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(credentials, "open_store", lambda env=None: EmptyStore())
     monkeypatch.setattr("video_cleaner.cli.locate_tools", lambda: TOOLS)
     monkeypatch.setattr(align, "probe_ffsubsync", lambda *a, **k: align.ProbeResult(True, "runs"))
+    monkeypatch.setattr(speech, "probe_detector", lambda *a, **k: align.ProbeResult(True, "runs"))
 
 
 def _invoke(*args: str, env: dict[str, str] | None = None) -> Any:
@@ -359,15 +360,25 @@ def test_a_missing_tool_exits_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert "Traceback" not in result.output
 
 
-def _broken_ffsubsync(monkeypatch: pytest.MonkeyPatch, result: align.ProbeResult) -> list[object]:
+def _stub_probe(
+    monkeypatch: pytest.MonkeyPatch, module: object, name: str, result: align.ProbeResult
+) -> list[object]:
     probes: list[object] = []
 
     def probe(*args: object, **kwargs: object) -> align.ProbeResult:
         probes.append(args)
         return result
 
-    monkeypatch.setattr(align, "probe_ffsubsync", probe)
+    monkeypatch.setattr(module, name, probe)
     return probes
+
+
+def _broken_ffsubsync(monkeypatch: pytest.MonkeyPatch, result: align.ProbeResult) -> list[object]:
+    return _stub_probe(monkeypatch, align, "probe_ffsubsync", result)
+
+
+def _broken_detector(monkeypatch: pytest.MonkeyPatch, result: align.ProbeResult) -> list[object]:
+    return _stub_probe(monkeypatch, speech, "probe_detector", result)
 
 
 def test_resolve_refuses_when_ffsubsync_is_not_usable_before_any_download(
@@ -418,6 +429,49 @@ def test_resolve_goes_on_when_ffsubsync_works(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     probes = _broken_ffsubsync(monkeypatch, align.ProbeResult(True, "runs"))
+    result, fake = _resolve(tmp_path, monkeypatch)
+    assert result.exit_code == 0, result.output
+    assert len(probes) == 1
+    assert len(fake.calls) == 1
+
+
+def test_resolve_refuses_when_the_speech_detector_does_not_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def download(*args: object, **kwargs: object) -> bytes:
+        raise AssertionError("a download was made")
+
+    monkeypatch.setattr(OpenSubtitlesClient, "download", download)
+    probes = _broken_detector(monkeypatch, align.ProbeResult(False, "ImportError: no onnxruntime"))
+    result, fake = _resolve(tmp_path, monkeypatch, DONE, env=LOGIN)
+    assert result.exit_code == 2
+    assert len(probes) == 1
+    assert fake.calls == []
+    assert "speech detector is not usable" in result.output
+    assert "ImportError: no onnxruntime" in result.output
+    assert "uv sync" in result.output
+    assert "nothing was looked up" in result.output
+    assert len(result.output.strip().splitlines()) == 1
+
+
+def test_a_detector_probe_timeout_is_refused_without_the_install_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _broken_detector(
+        monkeypatch, align.ProbeResult(False, "did not answer within 60 s", timed_out=True)
+    )
+    result, fake = _resolve(tmp_path, monkeypatch)
+    assert result.exit_code == 2
+    assert fake.calls == []
+    assert "did not answer within 60 s" in result.output
+    assert "nothing was looked up" in result.output
+    assert "uv sync" not in result.output
+
+
+def test_resolve_goes_on_when_the_speech_detector_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probes = _broken_detector(monkeypatch, align.ProbeResult(True, "runs"))
     result, fake = _resolve(tmp_path, monkeypatch)
     assert result.exit_code == 0, result.output
     assert len(probes) == 1

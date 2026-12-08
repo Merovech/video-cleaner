@@ -35,6 +35,7 @@ from video_cleaner.progress import (
 from video_cleaner.state import State, StateError, SubtitleStatus
 from video_cleaner.subtitles import align as _align
 from video_cleaner.subtitles import job as _job
+from video_cleaner.subtitles import speech as _speech
 from video_cleaner.subtitles.local import index_local_folders
 from video_cleaner.subtitles.models import QuotaInfo
 from video_cleaner.subtitles.opensubtitles import (
@@ -754,14 +755,20 @@ def _opensubtitles_client(settings: Settings, reporter: Reporter) -> OpenSubtitl
         _fail(f"credentials: {exc}")
 
 
-def _require_ffsubsync() -> None:
-    """Exit 2 unless ffsubsync starts. Sidecar and local candidates are aligned with it too, so
-    a broken one rejects every candidate, after the OpenSubtitles downloads were spent."""
-    result = _align.probe_ffsubsync()
+def _require_aligner() -> None:
+    """Exit 2 unless ffsubsync and the speech detector start. Every candidate, sidecar and local
+    ones too, is aligned and checked with them, so a broken one is found before any film's audio
+    is read or any OpenSubtitles download is spent."""
+    _require_started("ffsubsync", _align.probe_ffsubsync(), " (or `uv pip install ffsubsync`)")
+    _require_started("speech detector", _speech.probe_detector())
+
+
+def _require_started(name: str, result: _align.ProbeResult, other_fix: str = "") -> None:
+    """Exit 2 unless the probe of *name* passed; a timeout gets no install hint."""
     if result.ok:
         return
-    hint = "" if result.timed_out else "; run `uv sync` (or `uv pip install ffsubsync`)"
-    _fail(f"ffsubsync is not usable ({result.detail}){hint}; nothing was looked up")
+    hint = "" if result.timed_out else f"; run `uv sync`{other_fix}"
+    _fail(f"{name} is not usable ({result.detail}){hint}; nothing was looked up")
 
 
 def _resolve_subtitles(
@@ -852,7 +859,7 @@ def subs_resolve(
         _fail(str(exc))
     _logging(settings, verbose, quiet, log_file)
     tools = _tools()
-    _require_ffsubsync()
+    _require_aligner()
     with _open_reporter(settings, progress) as reporter, power.keep_awake():
         try:
             summary, held_back, plan_changed = _resolve_subtitles(

@@ -51,6 +51,7 @@ FFSUBSYNC_COMMAND = [
     "ffsubsync.ffsubsync",
     "--help",
 ]
+DETECTOR_COMMAND = [sys.executable, "-P", "-m", "video_cleaner.subtitles.vad_worker", "--check"]
 ICACLS_TIGHT = (
     "C:\\cfg\\config.toml DESKTOP\\user:(F)\n"
     "                    NT AUTHORITY\\SYSTEM:(F)\n\n"
@@ -91,7 +92,7 @@ class FakeRunner:
 
 
 class FakeProbe:
-    """The runner the ffsubsync check uses: it also gets the environment the child would see."""
+    """The runner of a start-up probe: it also gets the environment the child would see."""
 
     def __init__(self, outcome: tuple[int, str] | BaseException = FFSUBSYNC_HELP) -> None:
         self.outcome = outcome
@@ -150,6 +151,7 @@ def _run(tmp_path: Path, **kwargs: object) -> dict[str, Check]:
         "env": _env(tmp_path),
         "runner": FakeRunner(),
         "ffsubsync_runner": FakeProbe(),
+        "detector_runner": FakeProbe((0, "")),
         "disk_usage": _usage(10**12),
         "config_path": None,
         "python_version": (3, 12),
@@ -186,6 +188,7 @@ def test_doctor_all_ok(tmp_path: Path) -> None:
         "config permissions",
         "keyring",
         "ffsubsync",
+        "speech detector",
         "subtitle_cache_dir",
     ):
         assert name in checks
@@ -475,7 +478,15 @@ def test_doctor_checks_the_config_file_load_settings_reads(tmp_path: Path) -> No
         seen.append(list(cmd))
         return fake(cmd)
 
-    run_doctor(settings, env=env, runner=runner, disk_usage=_usage(10**12), windows=True)
+    run_doctor(
+        settings,
+        env=env,
+        runner=runner,
+        disk_usage=_usage(10**12),
+        windows=True,
+        ffsubsync_runner=FakeProbe(),
+        detector_runner=FakeProbe((0, "")),
+    )
     assert [c[1:] for c in seen if Path(c[0]).stem == "icacls"] == [[str(config)]]
 
 
@@ -836,6 +847,41 @@ def test_doctor_ffsubsync_timeout_says_it_did_not_answer(tmp_path: Path) -> None
     assert check.required
     assert "did not answer within 20 s" in check.detail
     assert "ffsubsync.ffsubsync" not in check.detail
+
+
+def test_doctor_checks_that_the_speech_detector_loads(tmp_path: Path) -> None:
+    probe = FakeProbe((0, ""))
+    check = _run(tmp_path, detector_runner=probe)["speech detector"]
+    assert check.ok is True
+    assert check.required
+    assert [cmd for cmd, _ in probe.calls] == [DETECTOR_COMMAND]
+
+
+def test_doctor_gives_the_detector_child_the_detectors_environment(tmp_path: Path) -> None:
+    probe = FakeProbe((0, ""))
+    env = {**_env(tmp_path), "VC_OPENSUBTITLES_PASSWORD": "p", "SOME_API_TOKEN": "t"}
+    _run(tmp_path, env=env, detector_runner=probe)
+    ((_, child_env),) = probe.calls
+    assert child_env == {**_env(tmp_path), "HF_HUB_OFFLINE": "1", "ORT_DISABLE_TELEMETRY": "1"}
+
+
+def test_doctor_speech_detector_failure_is_required_and_says_what_to_run(tmp_path: Path) -> None:
+    probe = FakeProbe((1, "ImportError: no onnxruntime\n"))
+    checks = _run(tmp_path, detector_runner=probe)
+    check = checks["speech detector"]
+    assert check.ok is False
+    assert check.required
+    assert "ImportError: no onnxruntime" in check.detail
+    assert "uv sync" in check.detail
+    assert checks["ffsubsync"].ok
+
+
+def test_doctor_speech_detector_timeout_says_it_did_not_answer(tmp_path: Path) -> None:
+    probe = FakeProbe(subprocess.TimeoutExpired(DETECTOR_COMMAND, 60))
+    check = _run(tmp_path, detector_runner=probe)["speech detector"]
+    assert check.ok is False
+    assert check.required
+    assert check.detail == "did not answer within 60 s"
 
 
 def test_doctor_reports_a_missing_subtitle_cache_without_creating_it(tmp_path: Path) -> None:
