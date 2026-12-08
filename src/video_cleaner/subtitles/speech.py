@@ -20,9 +20,9 @@ import math
 import shutil
 import sys
 import zipfile
-import zlib
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -107,6 +107,10 @@ _FILTERS = {
     AudioSource.DOWNMIX: "aresample=async=1:first_pts=0,aformat=channel_layouts=mono",
 }
 _LABEL_CHARS = 200
+#: The arrays of a cache file.
+_FIELDS = ("version", "frames", "bits", "source")
+#: The most the text of `source` may declare ("downmix" takes 28 bytes).
+_MAX_SOURCE_BYTES = 64
 
 
 class SpeechUnusable(Exception):
@@ -152,23 +156,45 @@ def save_speech(path: Path, data: SpeechData) -> None:
     write_bytes_atomic(path, buffer.getvalue())
 
 
+def _member(archive: zipfile.ZipFile, name: str) -> npt.NDArray[Any]:
+    """The array *name* of a cache file; `ValueError` unless its header is one we would write.
+
+    numpy allocates whatever a header declares before it reads any data, so the type and shape
+    are checked, against the bytes that are really there, before the array is built.
+    """
+    data = archive.read(f"{name}.npy")
+    stream = io.BytesIO(data)
+    if np.lib.format.read_magic(stream) != (1, 0):
+        raise ValueError("not an array file of the version we write")
+    shape, _, dtype = np.lib.format.read_array_header_1_0(stream)
+    if name == "bits":
+        fits = dtype == np.uint8 and len(shape) == 1 and 0 <= shape[0] <= len(data) - stream.tell()
+    elif name == "source":
+        fits = shape == () and dtype.kind == "U" and 0 < dtype.itemsize <= _MAX_SOURCE_BYTES
+    else:
+        fits = shape == () and dtype.kind == "i"
+    if not fits:
+        raise ValueError(f"unexpected type or shape of {name}")
+    array: npt.NDArray[Any] = np.load(io.BytesIO(data), allow_pickle=False)
+    return array
+
+
 def _parse_speech(raw: bytes) -> SpeechData | None:
-    loaded = np.load(io.BytesIO(raw), allow_pickle=False)
-    if not isinstance(loaded, np.lib.npyio.NpzFile):
-        return None
-    with loaded:
-        # A member that is not an array comes back as bytes: `asarray` lets the checks see it.
-        version, frames, bits = (np.asarray(loaded[n]) for n in ("version", "frames", "bits"))
-        source = str(loaded["source"])
-    if any(number.ndim != 0 or number.dtype.kind != "i" for number in (version, frames)):
-        return None
+    # Not `np.load` on the whole file: it picks the format by the first bytes, so what it reads
+    # need not be what was checked.
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        members = archive.infolist()
+        if sorted(m.filename for m in members) != sorted(f"{n}.npy" for n in _FIELDS):
+            return None
+        # We write them uncompressed, so a member is never larger than the file.
+        if any(m.compress_type != zipfile.ZIP_STORED for m in members):
+            return None
+        version, frames, bits, source = (_member(archive, name) for name in _FIELDS)
     count = int(frames)
-    if int(version) != SPEECH_VERSION or count < 0:
-        return None
-    if bits.dtype != np.uint8 or bits.shape != ((count + 7) // 8,):
+    if int(version) != SPEECH_VERSION or count < 0 or len(bits) != (count + 7) // 8:
         return None
     speech = np.unpackbits(bits, count=count).astype(np.bool_)
-    return SpeechData(speech, AudioSource(source))
+    return SpeechData(speech, AudioSource(str(source)))
 
 
 def load_speech(path: Path) -> SpeechData | None:
@@ -176,16 +202,9 @@ def load_speech(path: Path) -> SpeechData | None:
     try:
         raw = read_bytes_capped(path, MAX_CACHE_BYTES)
         return None if raw is None else _parse_speech(raw)
-    # The last two are what `zipfile` raises for a damaged compression method or stream.
-    except (
-        OSError,
-        ValueError,
-        KeyError,
-        EOFError,
-        zipfile.BadZipFile,
-        RuntimeError,
-        zlib.error,
-    ):
+    # Whatever is wrong with the file, the audio is read again. `zipfile` and numpy's header
+    # parser raise many kinds of error for damaged bytes (`TokenError` and `TypeError` among them).
+    except Exception:
         return None
 
 

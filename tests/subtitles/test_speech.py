@@ -8,6 +8,7 @@ import logging
 import shutil
 import struct
 import sys
+import tracemalloc
 import wave
 import zipfile
 from collections import namedtuple
@@ -608,20 +609,70 @@ def zip_of_plain_files() -> bytes:
     return buffer.getvalue()
 
 
-def damaged_stream() -> bytes:
-    """A compressed cache file whose first compressed block is not one."""
+def npy_header(descr: str, shape: tuple[int, ...]) -> bytes:
+    """A .npy file that declares *shape* of *descr* and holds none of it."""
     buffer = io.BytesIO()
-    np.savez_compressed(buffer, version=1, frames=100, bits=talk(0.2, 13), source="centre")
-    data = bytearray(buffer.getvalue())
-    name_length, extra_length = struct.unpack("<HH", data[26:30])
-    data[30 + name_length + extra_length] = 0xFF  # the reserved block type
-    return bytes(data)
+    np.lib.format.write_array_header_1_0(
+        buffer, {"descr": descr, "fortran_order": False, "shape": shape}
+    )
+    return buffer.getvalue()
+
+
+def raw_npy(header: str) -> bytes:
+    """A .npy file with *header* as its header text, whatever that says."""
+    text = header.encode("latin1") + b"\n"
+    return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(text)) + text
+
+
+def forged(member: str, content: bytes) -> bytes:
+    """A good cache file with the member *member* replaced by *content*."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(npz())) as good, zipfile.ZipFile(buffer, "w") as archive:
+        for name in good.namelist():
+            archive.writestr(name, content if name == f"{member}.npy" else good.read(name))
+    return buffer.getvalue()
+
+
+def with_declared_size(data: bytes, member: str, size: int) -> bytes:
+    """*data* with its central directory claiming that *member* is *size* bytes long."""
+    patched = bytearray(data)
+    record = patched.rindex(f"{member}.npy".encode()) - 46  # the directory comes last
+    assert patched[record : record + 4] == b"PK\x01\x02"
+    patched[record + 20 : record + 28] = struct.pack("<II", size, size)
+    return bytes(patched)
+
+
+def compressed(bits: npt.NDArray[Any]) -> bytes:
+    buffer = io.BytesIO()
+    np.savez_compressed(buffer, version=1, frames=100, bits=bits, source="centre")
+    return buffer.getvalue()
+
+
+# Cache files that are small on disk but ask the reader for far more memory, or that carry a
+# header numpy's parser trips over.
+LARGE = 200_000_000
+FORGED = {
+    "large-bits": forged("bits", npy_header("|u1", (LARGE,))),
+    "32-tib-of-bits": forged("bits", npy_header("|u1", (2**45,))),
+    "large-bits-and-a-lying-size": with_declared_size(
+        forged("bits", npy_header("|u1", (LARGE,))), "bits", LARGE + 128
+    ),
+    "bits-of-no-size": forged("bits", npy_header("<U0", (2**45,))),
+    "large-version": forged("version", npy_header("<i8", (2**45,))),
+    "large-frames": forged("frames", npy_header("<i8", (2**45,))),
+    "large-source": forged("source", npy_header("<U50000000", ())),
+    "other-header-version": forged("bits", b"\x93NUMPY\x02\x00" + bytes(8)),
+    "compressed": compressed(np.packbits(talk(0.2, 100))),
+    "compression-bomb": compressed(np.zeros(20_000_000, dtype=np.uint8)),
+    "unfinished-header": forged("bits", raw_npy("{'descr': (")),
+    "unhashable-header": forged("bits", raw_npy("{[]: 1}")),
+}
 
 
 BAD_CACHES = {
     "garbage": b"not a cache file at all",
     "not-arrays": zip_of_plain_files(),
-    "damaged-stream": damaged_stream(),
+    "forged-header": FORGED["32-tib-of-bits"],
     "empty": b"",
     "truncated": npz()[:-40],
     "a-bare-array": npy(),
@@ -661,6 +712,39 @@ def test_bad_cache_is_read_again(
     assert len(fake.reads) == 1
     saved = load_speech(film.cache_file)
     assert saved is not None and np.array_equal(saved.speech, talk(0.2))
+
+
+def load_traced(path: Path) -> tuple[SpeechData | None, int]:
+    """What `load_speech` gives for *path*, and the most memory it held while at it."""
+    tracemalloc.start()
+    try:
+        data = load_speech(path)
+        return data, tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+#: Above what a good read needs: the capped read alone asks for MAX_CACHE_BYTES.
+LITTLE_MEMORY = 10_000_000
+
+
+@pytest.mark.parametrize("bad", FORGED.values(), ids=FORGED.keys())
+def test_a_forged_cache_file_is_none_and_costs_little_memory(tmp_path: Path, bad: bytes) -> None:
+    path = tmp_path / "x-speech.npz"
+    path.write_bytes(bad)
+    data, peak = load_traced(path)
+    assert data is None
+    assert peak < LITTLE_MEMORY
+
+
+def test_only_the_checked_archive_is_read(tmp_path: Path) -> None:
+    # numpy would take this for a bare array (it goes by the first bytes) and allocate what the
+    # header says; `zipfile` takes it for an archive with something before it.
+    path = tmp_path / "x-speech.npz"
+    path.write_bytes(npy_header("|u1", (LARGE,)) + npz())
+    data, peak = load_traced(path)
+    assert data is not None and np.array_equal(data.speech, talk(0.2, 100))
+    assert peak < LITTLE_MEMORY
 
 
 def test_a_damaged_byte_anywhere_never_raises(tmp_path: Path) -> None:
