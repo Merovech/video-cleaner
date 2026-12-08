@@ -70,12 +70,13 @@ def cue_track(cues: Sequence[Cue], frames: int) -> npt.NDArray[np.float64]:
     Each cue counts for at most `MAX_CUE_S`, and what falls outside the film is dropped.
     """
     track = np.zeros(frames, dtype=np.float64)
-    ms_per_frame = 1000 / FRAMES_PER_S
     for cue in cues:
         end_ms = min(cue.end_ms, cue.start_ms + MAX_CUE_S * 1000)
-        start = max(round(cue.start_ms / ms_per_frame), 0)
+        # Deliberately not ms / 10, which rounds some half frames the other way: this is the
+        # expression the thresholds were measured with.
+        start = max(round(cue.start_ms / 1000 * FRAMES_PER_S), 0)
         # Clipped at 0 too: a negative end would count from the end of the array.
-        end = max(round(end_ms / ms_per_frame), 0)
+        end = max(round(end_ms / 1000 * FRAMES_PER_S), 0)
         track[start:end] = 1.0
     return track
 

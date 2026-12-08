@@ -144,6 +144,12 @@ def test_a_cue_counts_for_at_most_ten_seconds() -> None:
     assert cue_track([Cue(0, 60_000, "x")], 100_00).sum() == 1000
 
 
+def test_cue_times_round_to_frames_as_the_thresholds_were_measured() -> None:
+    # Deliberately ms / 1000 * 100, not ms / 10: 545 ms is frame 55 (not 54) at either end.
+    assert cue_track([Cue(545, 1000, "x")], 200).sum() == 45
+    assert cue_track([Cue(0, 545, "x")], 200).sum() == 55
+
+
 def test_cue_frames_outside_the_film_are_dropped() -> None:
     assert cue_track([Cue(9_000, 12_000, "x")], 1000).sum() == 100
 
