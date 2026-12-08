@@ -63,7 +63,7 @@ pythonpath = ["tests"]
 tmp_path_retention_policy = "failed"
 addopts = "-ra --strict-markers --strict-config --cov=src/video_cleaner --cov-report=term-missing"
 markers = [
-    "integration: tests that run real ffmpeg/ffprobe against generated media",
+    "integration: tests that run the real ffmpeg/ffprobe (generated media), Silero model or ffsubsync",
     "gpu: tests that require a GPU (excluded from CI)",
     "local: tests that require the local NAS/library (excluded from CI)",
 ]

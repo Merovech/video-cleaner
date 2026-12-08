@@ -164,7 +164,7 @@ def check_timing(
         failed = f"only {agreeing} of {readable} readable parts agree"
 
     numbers = (
-        f"correlation {correlation:.2f}, {agreeing} of {readable} parts agreeing, "
+        f"correlation {correlation:.3f}, {agreeing} of {readable} parts agreeing, "
         f"{empty} empty, {len(dissenting)} dissenting, {'centre channel' if centre else 'downmix'}"
     )
     return TimingVerdict(

@@ -86,7 +86,6 @@ _STAGED_LOG = "ffsubsync.log"
 _STAGED_SPEECH = "speech.npz"  # ffsubsync knows a speech reference by this extension
 
 _TRACEBACK_MARK = "Traceback (most recent call last)"
-_NO_SPEECH_MARK = "Unable to detect speech"
 
 # A number as ffsubsync prints it ("%.3f"), plus the exponent and non-finite forms a different
 # version could print; non-finite values are turned into None afterwards.
@@ -190,8 +189,8 @@ def _child_env(tools: Tools) -> dict[str, str]:
     """The filtered environment with the ffmpeg (and ffprobe) folders first on PATH.
 
     ffsubsync finds ffmpeg only through PATH. Python's stdio is set to UTF-8 so the log, which
-    names the video, is decoded the way `run_tool` reads it, and the console is pinned to plain,
-    wide output.
+    names the work files (their folder's path can hold any character), is decoded the way
+    `run_tool` reads it, and the console is pinned to plain, wide output.
     """
     env = filtered_environ()
     key = next((name for name in env if name.upper() == "PATH"), "PATH")
@@ -263,11 +262,15 @@ def probe_command(
     run: ProbeRunner | None,
     environ: Mapping[str, str] | None,
     timeout_s: float,
+    *,
+    last_line: bool = False,
 ) -> ProbeResult:
     """Run *cmd*, which only has to start and exit, and say whether it did.
 
     The child gets `filtered_environ` of *environ* (default: this process's). *run* is
     replaceable for tests; by default *cmd* runs in a fresh empty folder for at most *timeout_s*.
+    A failure is described by the first non-empty line of the output, or by the last one with
+    *last_line* (where a Python traceback names the error).
     """
     runner = run or partial(_run_probe, timeout_s=timeout_s)
     try:
@@ -278,8 +281,10 @@ def probe_command(
         return ProbeResult(False, f"{type(exc).__name__}: {exc}")
     if code == 0:
         return ProbeResult(True, "runs")
-    first = next((line.strip() for line in output.splitlines() if line.strip()), "")
-    return ProbeResult(False, first or f"exit {code}")
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        return ProbeResult(False, f"exit {code}")
+    return ProbeResult(False, lines[-1] if last_line else lines[0])
 
 
 def probe_ffsubsync(
@@ -353,12 +358,6 @@ def log_excerpt(log: logging.Logger, label: str, program: str, text: str) -> Non
         log.warning("%s: the end of %s's output:\n%s", label, program, "\n".join(kept))
 
 
-def _failure_reason(text: str, what: str) -> str:
-    if _NO_SPEECH_MARK in text:
-        return f"{what}: no speech found in the audio"
-    return what
-
-
 def _validated_srt(path: Path, settings: Settings) -> tuple[NormalisedSubtitle | None, str]:
     """(ffsubsync's output as clean cues, "") or (None, why it is unusable)."""
     try:
@@ -408,7 +407,7 @@ def _run(
         text = read_log(log_path, "")
         _log.warning("%s: ffsubsync exited with code %d", label, exc.returncode)
         log_excerpt(_log, label, "ffsubsync", text)
-        return None, text, _failure_reason(text, f"ffsubsync exited with code {exc.returncode}")
+        return None, text, f"ffsubsync exited with code {exc.returncode}"
     except ToolTimedOut as exc:
         text = read_log(log_path, "")
         _log.warning("%s: %s", label, exc)
@@ -451,16 +450,11 @@ def align_subtitle(
         if result.returncode != 0:
             _log.warning("%s: ffsubsync exited with code %d", task, result.returncode)
             log_excerpt(_log, task, "ffsubsync", text)
-            return AlignResult(
-                ok=False,
-                reason=_failure_reason(text, f"ffsubsync exited with code {result.returncode}"),
-            )
+            return AlignResult(ok=False, reason=f"ffsubsync exited with code {result.returncode}")
         if _TRACEBACK_MARK in text:
             _log.warning("%s: ffsubsync reported an error", task)
             log_excerpt(_log, task, "ffsubsync", text)
-            return AlignResult(
-                ok=False, reason=_failure_reason(text, "ffsubsync reported an error")
-            )
+            return AlignResult(ok=False, reason="ffsubsync reported an error")
         offset_s, scale, score = parse_ffsubsync_log(text)
         accepted, numbers = accept_alignment(offset_s, scale, settings)
         if not accepted:

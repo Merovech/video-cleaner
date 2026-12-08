@@ -749,7 +749,7 @@ def test_an_accepted_reason_carries_the_alignment_and_the_timing_numbers(
     patch_run(monkeypatch, FakeFfsubsync())
     result = case.run()
     assert result.reason == (
-        "offset -3.000 s, framerate scale 1.000, correlation 1.00, 6 of 6 parts agreeing, "
+        "offset -3.000 s, framerate scale 1.000, correlation 0.997, 6 of 6 parts agreeing, "
         "0 empty, 0 dissenting, centre channel"
     )
     assert result.timing is not None and result.timing.ok
@@ -975,14 +975,6 @@ def test_a_failed_tool_is_a_failed_result_not_an_exception(
     assert result == AlignResult(ok=False, reason=result.reason)
     assert "2" in result.reason
     assert not case.out.exists()
-
-
-def test_a_failed_tool_reason_names_no_speech_when_the_log_says_so(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    case = Case(tmp_path)
-    patch_run(monkeypatch, FakeFfsubsync(raises=failed(1), log=fixture_text("no_audio_stream")))
-    assert "speech" in case.run().reason
 
 
 def test_the_reason_never_carries_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

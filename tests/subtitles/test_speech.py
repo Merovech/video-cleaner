@@ -14,6 +14,7 @@ import wave
 import zipfile
 from collections import namedtuple
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -215,6 +216,7 @@ def test_the_constants() -> None:
     assert speech.BYTES_PER_S == 32_000
     assert speech.SPACE_MARGIN_BYTES == 200_000_000
     assert speech.READ_TIMEOUT_S == 3600.0
+    assert speech.MIN_READ_BYTES_PER_S == 5_000_000
     assert speech.DETECT_TIMEOUT_S == 1800.0
     assert speech.SPEECH_VERSION == 1
     assert speech.MAX_CACHE_BYTES == 4_000_000
@@ -266,6 +268,22 @@ def test_centre_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "film.mkv" in kwargs["label"]
     updates = list(kwargs["parser"](["out_time_us=50000000\n", "progress=continue\n"]))
     assert updates == [Progress(percent=50.0, fps=None, speed=None, eta_s=None)]
+
+
+@pytest.mark.parametrize(
+    ("size", "timeout_s"),
+    [(18_000_000_000, 3600.0), (90_000_000_000, 18_000.0)],
+    ids=["the hour", "longer for a very large file"],
+)
+def test_the_read_timeout_grows_with_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int, timeout_s: float
+) -> None:
+    # ffmpeg reads the whole file, so a very large one on a slow share needs more than an hour.
+    film = Film(tmp_path)
+    film.info = replace(film.info, size=size)
+    fake = patch_run(monkeypatch, FakeTools(talk(0.2)))
+    film.get()
+    assert fake.reads[0][1]["timeout_s"] == timeout_s
 
 
 def test_the_detector_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -922,6 +940,23 @@ def test_the_probe_reports_why_the_detector_does_not_load() -> None:
     assert result.ok is False
     assert result.timed_out is False
     assert result.detail == "ImportError: no onnxruntime"
+
+
+def test_the_probe_reports_the_last_line_of_a_traceback() -> None:
+    # A crash before `main` prints a traceback: its last line names the error.
+    output = """\
+Traceback (most recent call last):
+  File "vad_worker.py", line 1, in <module>
+    import numpy
+ModuleNotFoundError: No module named 'numpy'
+
+"""
+    result = probe_detector(ProbeRun((1, output)), {})
+    assert result.detail == "ModuleNotFoundError: No module named 'numpy'"
+
+
+def test_the_probe_names_the_exit_code_of_a_silent_failure() -> None:
+    assert probe_detector(ProbeRun((3, "   ")), {}).detail == "exit 3"
 
 
 def test_the_probe_gives_the_model_a_minute_to_load() -> None:

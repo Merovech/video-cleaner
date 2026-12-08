@@ -367,7 +367,7 @@ them):
 | `wanted` | No English subtitle in the file; the lookup has not finished. Also the state of a file whose lookup stopped early: no credentials, login refused, allowance spent, OpenSubtitles failing, cache folder not writable or too full for the audio, or the audio could not be read or listened to this time (`the audio could not be read: ...`; counted as skipped, and the job goes on). Its reason says which. A film whose audio read keeps failing stays `wanted` and is read again on each `subs resolve` that has a candidate for it. | Run `subs resolve`; `auth` if credentials are missing; for a read that keeps failing, look in the run log. A queued `wanted` file is deferred by `run` unless you pass `--include-unresolved`; a file delivered that way is never looked up afterwards (`subs resolve` skips it and `subs status` counts it as already delivered, `plan --retry` refuses a completed file), so it only gets a subtitle after you have replaced the original with the result and surveyed again. |
 | `found` | A subtitle was accepted and is in the cache. The file is planned as a remux (or an encode) that adds it. | Review the plan, `plan --ack`, `run`. |
 | `not_needed` | The file has a full English track. Nothing is added. | Nothing. |
-| `unavailable` | The lookup finished and nothing passed, or the film's timing cannot be checked (`timing cannot be checked: ...`: no audio track, audio covering under 98% of the video, or speech in under 1% of it). Otherwise the reason says what each source did, and a file that used up `subtitle_candidates_per_file` downloads says so. The file is not retried by itself and a re-survey keeps the status. | Nothing, if you can do without: the file is encoded or left alone as planned, with no subtitle. To try again put a subtitle beside the video or in a local folder, or loosen an alignment setting (`align_max_offset_s`, `align_scale_tolerance` or `align_min_correlation`; the other rules of the timing check are fixed), then `subs retry --path` and `subs resolve`. Neither helps a film whose timing cannot be checked. |
+| `unavailable` | The lookup finished and nothing passed, or the film's timing cannot be checked (`timing cannot be checked: ...`: no audio track, or audio that ffmpeg read without reporting an error but that covers under 98% of the video or has speech in under 1% of it; the same shortfall with errors from ffmpeg leaves the file `wanted`). Otherwise the reason says what each source did, and a file that used up `subtitle_candidates_per_file` downloads says so. The file is not retried by itself and a re-survey keeps the status. | Nothing, if you can do without: the file is encoded or left alone as planned, with no subtitle. To try again put a subtitle beside the video or in a local folder, or loosen an alignment setting (`align_max_offset_s`, `align_scale_tolerance` or `align_min_correlation`; the other rules of the timing check are fixed), then `subs retry --path` and `subs resolve`. Neither a subtitle nor a setting changes a film whose timing cannot be checked, but reading it again can: `subs retry --path` deletes any saved speech data and the next `subs resolve` reads the audio again (when it has a candidate to check). Do that if a network share may have dropped during the read without ffmpeg reporting it. |
 | `unclear` | The tool cannot tell whether the file needs one: a subtitle track tagged `und` or with no language tag, English only as closed captions, or a multi-part film. | See below. |
 
 A track tagged **`und`**, or with no language tag at all, flags the file (unless the file has an
@@ -445,8 +445,15 @@ modification time, `<source>` is `sidecar`, `local` or `opensubtitles`, and `<id
 digits taken from the subtitle's text (sidecar and local) or the OpenSubtitles file number.
 
 Reading a film's audio needs room in this folder for the temporary WAV, about 115 MB per hour of
-film, plus a 200 MB margin. Without it the job stops, as for a folder that cannot be written
-(`... cannot be written (OSError)`). Other files you may see there:
+film, plus a 200 MB margin. Without it the job stops, as for a folder that cannot be written, and
+the reason says how much room is missing (`... cannot be written (not enough room to read the
+audio: N MB needed, M MB free)`).
+
+A finished `.srt` that is already there for a candidate is reused as it is, without being aligned or
+checked for timing again (only that it is still the tool's own plain SRT, looks English and is not
+longer than the video allows), so a changed alignment setting does not judge it again.
+
+Other files you may see there:
 
 | Name | What it is |
 |---|---|

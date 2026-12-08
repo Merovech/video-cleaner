@@ -97,6 +97,24 @@ def test_main_writes_the_speech_array(tmp_path: Path) -> None:
     assert speech.tolist() == [True] * (1536 // 160)
 
 
+def test_main_gives_the_model_the_samples_of_the_wav_at_full_scale_one(tmp_path: Path) -> None:
+    # Signed 16-bit, low byte first: 16384 is half of full scale, either way.
+    wav, out = tmp_path / "in.wav", tmp_path / "out.npy"
+    with wave.open(str(wav), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16_000)
+        handle.writeframes(np.array([16384, -16384], dtype=np.int16).tobytes())
+    heard: list[float] = []
+
+    def model(audio: npt.NDArray[np.float32]) -> object:
+        heard.extend(audio[:3].tolist())
+        return np.zeros((len(audio) // 512, 1), dtype=np.float32)
+
+    assert main([str(wav), str(out)], load=lambda: model) == 0
+    assert heard == [0.5, -0.5, 0.0]
+
+
 @pytest.mark.parametrize("problem", ["stereo", "8 kHz", "not a wav", "model fails to load"])
 def test_main_fails_with_one_line_and_no_output(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], problem: str

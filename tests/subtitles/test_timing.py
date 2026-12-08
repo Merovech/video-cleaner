@@ -30,7 +30,7 @@ def test_an_accepted_reason_carries_the_numbers(centre: bool, source: str) -> No
     speech, cues = synthetic_speech()
     v = check(speech, cues, centre)
     assert v.reason == (
-        f"correlation {v.correlation:.2f}, 6 of 6 parts agreeing, 0 empty, 0 dissenting, {source}"
+        f"correlation {v.correlation:.3f}, 6 of 6 parts agreeing, 0 empty, 0 dissenting, {source}"
     )
 
 
@@ -39,6 +39,14 @@ def test_a_shifted_subtitle_is_rejected_for_correlation() -> None:
     v = check(speech, moved(cues, 5.0))
     assert not v.ok and v.reason.startswith("correlation") and "below" in v.reason
     assert v.reason.endswith("dissenting, centre channel")
+
+
+def test_a_correlation_just_below_the_minimum_does_not_read_as_equal_to_it() -> None:
+    speech, cues = synthetic_speech()
+    late = moved(cues, -0.9)
+    at = check_timing(speech, late, centre=True, min_correlation=0.0).correlation
+    v = check_timing(speech, late, centre=True, min_correlation=at + 0.0004)
+    assert not v.ok and f"correlation {at:.3f}," in v.reason
 
 
 def test_another_films_subtitle_is_rejected() -> None:
@@ -93,6 +101,33 @@ def test_one_weak_part_passes_on_centre_only() -> None:
     assert centre.ok and not downmix.ok
     assert downmix.reason.startswith("only 5 of 6 readable parts agree; correlation")
     assert downmix.reason.endswith("downmix")
+
+
+def test_two_weak_parts_are_rejected_even_on_centre() -> None:
+    speech, cues = synthetic_speech()
+    speech[20_000:30_000] = synthetic_speech(seed=22, seconds=100)[0]
+    speech[40_000:50_000] = synthetic_speech(seed=23, seconds=100)[0]
+    v = check(speech, cues)
+    assert (v.agreeing, v.readable, v.dissenting) == (4, 6, 0)
+    assert not v.ok
+    assert v.reason.startswith("only 4 of 6 readable parts agree; correlation")
+
+
+@pytest.mark.parametrize(
+    ("shift_s", "dissenting", "start"),
+    [(55, 1, "part 3 of 6 is 55.0 s off"), (65, 0, "correlation")],
+    ids=["within reach", "beyond reach"],
+)
+def test_a_part_is_searched_for_at_most_a_minute_each_way(
+    shift_s: int, dissenting: int, start: str
+) -> None:
+    # Parts of 300 s, so the search is bounded by the cap and not by the part's length. The
+    # speech of the third part is moved against its lines.
+    speech, cues = synthetic_speech(seconds=1800)
+    speech[60_000:90_000] = np.roll(speech[60_000:90_000], shift_s * 100)
+    v = check(speech, cues)
+    assert (v.agreeing, v.dissenting, v.ok) == (5, dissenting, not dissenting)
+    assert v.reason.startswith(start)
 
 
 def test_the_correlation_minimum_is_inclusive() -> None:

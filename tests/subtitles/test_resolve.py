@@ -322,15 +322,29 @@ def test_a_failed_audio_read_stops_and_blames_no_file(
 def test_a_full_cache_drive_while_reading_the_audio_stops_instead_of_rejecting_the_file(
     tmp_path: Path, source: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    full = OSError(errno.ENOSPC, "not enough room to read the audio")
+    why = "not enough room to read the audio: 315 MB needed, 12 MB free"
+    full = OSError(errno.ENOSPC, why, str(tmp_path / "named-by-the-error"))
     case = file_case(tmp_path, source, FakeSpeech(full))
     with caplog.at_level(logging.DEBUG), pytest.raises(CacheUnwritable) as caught:
         case.resolve()
     assert caught.value.record.status is SubtitleStatus.WANTED
+    # A full drive says so, with the numbers; the path the error carries goes nowhere.
+    assert caught.value.reason.endswith(f"cannot be written ({why})")
+    assert caught.value.record.reason == caught.value.reason
+    assert why in caplog.text
+    assert "named-by-the-error" not in caught.value.reason + caplog.text
     assert case.client is not None and case.client.calls == 0
     assert len(case.speech.calls) == 1
     assert "rejected" not in caplog.text
     assert case.cache_files() == []
+
+
+def test_another_disk_error_while_reading_the_audio_names_only_its_kind(tmp_path: Path) -> None:
+    denied = PermissionError(errno.EACCES, "Permission denied", str(tmp_path / "named-by-it"))
+    case = file_case(tmp_path, "sidecar", FakeSpeech(denied))
+    with pytest.raises(CacheUnwritable) as caught:
+        case.resolve()
+    assert caught.value.reason.endswith("cannot be written (PermissionError)")
 
 
 def test_a_missing_ffmpeg_while_reading_the_audio_propagates(tmp_path: Path) -> None:

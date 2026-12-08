@@ -63,8 +63,10 @@ MIN_SPEECH_SHARE = 0.01
 #: The size of one second of the WAV, and the room to spare beyond a film's worth of it.
 BYTES_PER_S = 32_000
 SPACE_MARGIN_BYTES = 200_000_000
-#: The read may go over the network; an hour is far past any healthy run.
+#: The read may go over the network and takes the whole file: it gets an hour, or as long as
+#: the file takes at `MIN_READ_BYTES_PER_S` when that is longer.
 READ_TIMEOUT_S = 3600.0
+MIN_READ_BYTES_PER_S = 5_000_000
 DETECT_TIMEOUT_S = 1800.0
 #: How long the `--check` probe may take; it only loads the model.
 DETECTOR_PROBE_TIMEOUT_S = 60.0
@@ -168,7 +170,9 @@ def probe_detector(
     the environment of a real detection. *run* is replaceable for tests.
     """
     cmd = [*detector_command(), "--check"]
-    return probe_command(cmd, run, detector_environ(environ), DETECTOR_PROBE_TIMEOUT_S)
+    return probe_command(
+        cmd, run, detector_environ(environ), DETECTOR_PROBE_TIMEOUT_S, last_line=True
+    )
 
 
 def save_speech(path: Path, data: SpeechData) -> None:
@@ -291,7 +295,7 @@ def _read_audio(
             heartbeat_s=settings.heartbeat_s,
             parser=partial(parse_ffmpeg_progress, duration_s=info.duration_s),
             stderr_log=log_path,
-            timeout_s=READ_TIMEOUT_S,
+            timeout_s=max(READ_TIMEOUT_S, info.size / MIN_READ_BYTES_PER_S),
             check=True,
         )
     except (ToolFailed, ToolTimedOut, ToolOutputError):

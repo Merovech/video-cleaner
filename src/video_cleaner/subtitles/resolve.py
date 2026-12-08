@@ -49,6 +49,7 @@ rejection of that candidate, not an exception.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import logging
 import math
@@ -527,11 +528,11 @@ class _Resolution:
 
     def _unwritable(self, exc: OSError) -> CacheUnwritable:
         reason = f"the subtitle cache folder {_safe(self.cache_dir, 150)} cannot be written"
-        _log.warning("%s: %s (%s)", self.label, reason, type(exc).__name__)
-        return CacheUnwritable(
-            self._record(SubtitleStatus.WANTED, f"{reason} ({type(exc).__name__})"),
-            f"{reason} ({type(exc).__name__})",
-        )
+        # A full drive says what is missing (`strerror` carries no path, `str(exc)` would).
+        full = exc.errno == errno.ENOSPC and exc.strerror
+        reason = f"{reason} ({_safe(exc.strerror, 150) if full else type(exc).__name__})"
+        _log.warning("%s: %s", self.label, reason)
+        return CacheUnwritable(self._record(SubtitleStatus.WANTED, reason), reason)
 
     def _remember(self, file_id: int) -> None:
         """Remember that *file_id* was downloaded (and so possibly counted) and is not wanted
