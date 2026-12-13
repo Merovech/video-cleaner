@@ -209,5 +209,9 @@ def test_the_worker_runs_as_a_child_process(tmp_path: Path) -> None:
         done = subprocess.run(  # noqa: S603
             [*command, *arguments], capture_output=True, text=True, timeout=120, check=False
         )
-        assert (done.returncode, done.stderr) == (0, "")
+        # onnxruntime logs warnings of its own to stderr (on a CI runner: "device_discovery ...
+        # Skipping pci_bus_id"); they are not ours and say nothing is wrong. An error of ours
+        # would be a traceback or a line of the `Type: message` form `main` prints.
+        ours = [line for line in done.stderr.splitlines() if "onnxruntime" not in line]
+        assert (done.returncode, ours) == (0, [])
     assert not np.load(out, allow_pickle=False).any()

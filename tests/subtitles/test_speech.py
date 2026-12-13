@@ -947,6 +947,8 @@ def loudness(samples: npt.NDArray[np.float64], start_s: float, end_s: float) -> 
 @pytest.mark.integration
 def test_the_wav_keeps_the_video_timeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Audio that starts 5 s late and has a 5 s hole: silent at 0-5 s and 15-20 s of the video.
+    # Uncompressed audio, because an encoder with a fixed frame size (ac3) lets some ffmpeg
+    # versions (Ubuntu's 6.x) join the frames either side of the hole and close it.
     data, heard, printed = real_ffmpeg_read(
         tmp_path,
         monkeypatch,
@@ -956,7 +958,7 @@ def test_the_wav_keeps_the_video_timeline(tmp_path: Path, monkeypatch: pytest.Mo
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=25",
             "-map", "0:v", "-map", "1:a",
             "-af", "aselect='not(between(t,15,20))'",
-            "-c:v", "mpeg4", "-c:a", "ac3",
+            "-c:v", "mpeg4", "-c:a", "pcm_s16le",
         ],
     )  # fmt: skip
     assert data.source is AudioSource.DOWNMIX
