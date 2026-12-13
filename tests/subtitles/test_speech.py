@@ -944,6 +944,34 @@ def loudness(samples: npt.NDArray[np.float64], start_s: float, end_s: float) -> 
     return float(np.sqrt(np.mean(part**2)))
 
 
+def timeline_diagnosis(media: Path, samples: npt.NDArray[np.float64]) -> str:  # DIAGNOSTIC
+    tools = locate_tools()
+    probed = subprocess.run(  # noqa: S603
+        [
+            str(tools.ffprobe),
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "csv=p=0",
+            str(media),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    times = [float(x) for x in probed.stdout.split() if x.replace(".", "", 1).isdigit()]
+    jumps = [(a, b) for a, b in zip(times, times[1:], strict=False) if b - a > 1.0]
+    version = subprocess.run(  # noqa: S603
+        [str(tools.ffmpeg), "-version"], capture_output=True, text=True, check=False
+    ).stdout.splitlines()[0]
+    profile = [round(loudness(samples, s, s + 1), 3) for s in range(30)]
+    return f"{version}\npackets {len(times)} first {times[:2]} jumps {jumps}\nloudness {profile}"
+
+
 @pytest.mark.integration
 def test_the_wav_keeps_the_video_timeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Audio that starts 5 s late and has a 5 s hole: silent at 0-5 s and 15-20 s of the video.
@@ -965,6 +993,7 @@ def test_the_wav_keeps_the_video_timeline(tmp_path: Path, monkeypatch: pytest.Mo
     assert printed == ""  # anything printed would make a failed check look like a failed read
     samples = read_wav(heard)
     assert len(samples) / 16_000 == pytest.approx(30.0, abs=0.1)
+    print(timeline_diagnosis(tmp_path / "library" / "clip.mkv", samples))  # DIAGNOSTIC, remove
     for start, end in ((1, 4), (16, 19)):
         assert loudness(samples, start, end) < 0.001
     for start, end in ((8, 13), (22, 28)):
