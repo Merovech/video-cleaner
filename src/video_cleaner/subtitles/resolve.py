@@ -3,25 +3,30 @@
 `resolve_subtitle` takes a file's `SubtitleRecord` and returns the new one; it does not touch
 the state database (the caller stores the record). Every candidate, wherever it comes from,
 goes through the same gauntlet: it is normalised to plain cues, its text must look English,
-it is aligned to the video's audio (skipped only for a hash match, which says the subtitle was
-made for this very file), and the result is read back and checked again (still English, at
-least 95% of the cues, not longer than the video can hold). The text that is cached is always
-our own normalised SRT of the accepted result, never a file as it was downloaded or as
-ffsubsync wrote it. A wrong subtitle is worse than none, so every doubt is a rejection.
+it is aligned to the film's speech data and its timing checked against it (a hash match too: it
+says what the subtitle was uploaded for, not that its timing is right), and the result is read
+back and checked again (still English, at least 95% of the cues, not longer than the video can
+hold). The speech data is obtained once, when the first candidate gets that far; a film whose
+audio cannot be used for that (no audio stream, too little speech) is UNAVAILABLE. The text that
+is cached is always our own normalised SRT of the accepted result, never a file as it was
+downloaded or as ffsubsync wrote it. A wrong subtitle is worse than none, so every doubt is a
+rejection.
 
 OpenSubtitles downloads are the scarce thing (the allowance is counted on the download
 request), so an online candidate is handled in a quota-safe order: a finished cache file or the
-download of a killed run is reused before anything is requested, and the download is written to
-disk before the slow alignment starts. Nothing a server or a subtitle file says reaches a path,
-a command line or a log unescaped: cache names are built from a hash and a number only.
+download of a killed run is reused before anything is requested, the speech data is obtained
+before the first request (no download is spent on a film whose audio cannot be used), and the
+download is written to disk before the slow alignment starts. Nothing a server or a subtitle
+file says reaches a path, a command line or a log unescaped: cache names are built from a hash
+and a number only.
 
 A download is spent once per file and never twice: the ids that were downloaded and rejected are
 remembered, and `subtitle_candidates_per_file` bounds the downloads of the file in total, across
 calls (the record's `attempts` counts them). A download kept on disk is reused for free: a
-candidate rejected for a reason a setting can undo (the alignment score, the length, the cue
-count) keeps its normalised download, so that after `subs retry` and a looser setting it is
-checked again without another request; one rejected for its content (not English, not a
-subtitle) does not. Adopting a kept download or a finished cache file never counts.
+candidate rejected for a reason a setting can undo (the alignment limits and timing check, the
+length, the cue count) keeps its normalised download, so that after `subs retry` and a looser
+setting it is checked again without another request; one rejected for its content (not English,
+not a subtitle) does not. Adopting a kept download or a finished cache file never counts.
 
 Failure surface of `resolve_subtitle`:
 
@@ -29,11 +34,13 @@ Failure surface of `resolve_subtitle`:
 - `OnlineFailure`: a login or service failure; the record stays WANTED. The id of a download
   that failed after the server may have counted it is remembered; one that provably never
   reached the server (`DownloadNotCounted`) is not.
+- `AudioFailed`: reading the audio or detecting speech failed this time; the record stays
+  WANTED, no candidate is blamed and nothing was downloaded.
 - `CacheUnwritable`: the cache folder cannot be written (before a download, or when the
-  download cannot be kept), or any disk error after a download (the aligner's folder, its
-  output, the result): nothing more may be downloaded, the download stays on disk and its id is
-  not blamed.
-- `ToolNotFound` from the aligner.
+  download cannot be kept) or lacks room for reading the audio, or any disk error after a
+  download (the aligner's folder, its output, the result): nothing more may be downloaded, a
+  download stays on disk and its id is not blamed.
+- `ToolNotFound` from the aligner or the reading of the speech data.
 - `ValueError` for a bad argument or a cache folder that overlaps the library (bugs).
 
 A problem with the candidate itself (a rejected file, a sidecar that cannot be read) is a
@@ -42,6 +49,7 @@ rejection of that candidate, not an exception.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import logging
 import math
@@ -69,6 +77,7 @@ from video_cleaner.subtitles.cache import (
     prune_kept_downloads,
     reusable_ids,
     sidecar_candidates,
+    speech_cache_path,
     sweep_align_workdirs,
 )
 from video_cleaner.subtitles.language import looks_english
@@ -77,7 +86,7 @@ from video_cleaner.subtitles.local import (
     match_local,
     title_year_confidence,
 )
-from video_cleaner.subtitles.models import QuotaInfo
+from video_cleaner.subtitles.models import QuotaInfo, SpeechData
 from video_cleaner.subtitles.names import TitleYear, normalise_title, parse_library_name
 from video_cleaner.subtitles.opensubtitles import (
     AuthError,
@@ -89,10 +98,13 @@ from video_cleaner.subtitles.opensubtitles import (
     rank_results,
 )
 from video_cleaner.subtitles.quota import format_utc, quota_usable
+from video_cleaner.subtitles.speech import SpeechFailed, SpeechUnusable, get_speech
 from video_cleaner.subtitles.textfmt import NormalisedSubtitle, SubtitleRejected, normalise_subtitle
 from video_cleaner.tools import Tools
 
 __all__ = [
+    "UNCHECKABLE_PREFIX",
+    "AudioFailed",
     "CacheUnwritable",
     "OnlineFailure",
     "QuotaStop",
@@ -114,7 +126,7 @@ _MAX_FILE_ID = 2**63 - 1
 #: An aligned subtitle must keep at least this share of the cues it was given.
 MIN_CUES_KEPT_PERCENT = 95
 #: A subtitle may end this much (factor, plus seconds) after the video does, for credits and
-#: for a cut that differs a little; a hash match on the wrong cut is caught by this alone.
+#: for a cut that differs a little.
 DURATION_FACTOR = 1.10
 DURATION_SLACK_S = 120.0
 MAX_REASON_CHARS = 300
@@ -132,6 +144,8 @@ LOGIN_REFUSED = "unavailable: OpenSubtitles login was refused this run"
 #: a row (it tells it from its own UNCLEAR rows by this).
 MULTI_PART_PREFIX = "multi-part film"
 MULTI_PART = f"{MULTI_PART_PREFIX}: subtitle lookup needs the parts combined (not supported yet)"
+#: What the reason of a film whose audio cannot be used to check a subtitle starts with.
+UNCHECKABLE_PREFIX = "timing cannot be checked: "
 
 
 class SubtitleClient(Protocol):
@@ -155,7 +169,8 @@ class ResolveContext:
     """Everything `resolve_subtitle` needs besides the file: settings, tools, the console,
     the indexed local subtitle folders, the OpenSubtitles client (None when there are no
     credentials, or the login was refused: the online step is skipped and *offline_reason* is
-    what the WANTED record says), the aligner and the clock (both replaceable)."""
+    what the WANTED record says), the aligner, the source of the speech data and the clock (all
+    three replaceable)."""
 
     settings: Settings
     tools: Tools
@@ -164,6 +179,7 @@ class ResolveContext:
     client: SubtitleClient | None
     offline_reason: str = NO_CREDENTIALS
     align: Callable[..., AlignResult] = align_subtitle
+    speech: Callable[..., SpeechData] = get_speech
     now: Callable[[], datetime] = field(default=_utc_now)
 
 
@@ -189,6 +205,11 @@ class QuotaStop(ResolveStop):
 class CacheUnwritable(ResolveStop):
     """The cache folder cannot be written (disk full, no permission). The job should stop
     resolving subtitles: every further download would be spent for nothing."""
+
+
+class AudioFailed(ResolveStop):
+    """The film's audio could not be read, or speech not detected in it, this time. The record
+    stays WANTED, no candidate is blamed and nothing was downloaded; other files can go on."""
 
 
 class OnlineFailure(ResolveStop):
@@ -219,8 +240,8 @@ class _PerFileLimit(Exception):
 class _Vetted:
     """The outcome of vetting a candidate: its accepted cues, or why it was rejected.
 
-    *keep* says a rejection is one a setting can undo (alignment score, length, cue count), so
-    that a download of it is kept for a later retry; a content rejection is not kept.
+    *keep* says a rejection is one a setting can undo (alignment and timing, length, cue count),
+    so that a download of it is kept for a later retry; a content rejection is not kept.
     """
 
     cues: NormalisedSubtitle | None
@@ -265,11 +286,20 @@ class _Resolution:
         self._probed = False
         self.notes: dict[str, list[str]] = {"sidecar": [], "local": [], "online": []}
         self._target: TitleYear | None = None
+        self._speech_data: SpeechData | None = None
 
     def run(self) -> SubtitleRecord:
         if len(self.rec.parts) > 1:
             _log.info("%s: a multi-part film; no subtitle lookup", self.label)
             return self._record(SubtitleStatus.UNCLEAR, MULTI_PART)
+        try:
+            return self._lookup()
+        except SpeechUnusable as exc:
+            reason = UNCHECKABLE_PREFIX + _safe(exc, 200)
+            _log.info("%s: %s", self.label, reason)
+            return self._record(SubtitleStatus.UNAVAILABLE, reason)
+
+    def _lookup(self) -> SubtitleRecord:
         for path in sidecar_candidates(self.rec.path):
             found = self._file_candidate(path, "sidecar")
             if found is not None:
@@ -291,6 +321,29 @@ class _Resolution:
         if self._target is None:
             self._target = parse_library_name(self.rec.path)
         return self._target
+
+    def _speech(self) -> SpeechData:
+        """The film's speech data, obtained on first use and then reused for every candidate.
+
+        A failure ends the resolution (no caller catches it and goes on to another candidate), so
+        the audio is not tried twice in one call. A full or unwritable cache drive is turned into
+        `CacheUnwritable` here, so that no caller takes it for a candidate's file error.
+        """
+        if self._speech_data is None:
+            try:
+                self._speech_data = self.ctx.speech(
+                    self.ctx.tools,
+                    self.info,
+                    speech_cache_path(self.cache_dir, self.key),
+                    self.settings,
+                    self.ctx.reporter,
+                )
+            except SpeechFailed as exc:
+                reason = f"the audio could not be read: {_safe(exc, 200)}"
+                raise AudioFailed(self._record(SubtitleStatus.WANTED, reason), reason) from None
+            except OSError as exc:
+                raise self._unwritable(exc) from None
+        return self._speech_data
 
     def _record(self, status: SubtitleStatus, reason: str) -> SubtitleRecord:
         return replace(
@@ -364,45 +417,40 @@ class _Resolution:
             return None, "does not look English"
         return norm, ""
 
-    def _vet(self, norm: NormalisedSubtitle, names: CacheNames, hash_exact: bool) -> _Vetted:
-        """Language, alignment and the checks on its result. An `OSError` and `ToolNotFound`
-        propagate."""
+    def _vet(self, norm: NormalisedSubtitle, names: CacheNames) -> _Vetted:
+        """Language, alignment with its timing check, and the checks on its result. An `OSError`,
+        `ToolNotFound` and what `_speech` raises propagate."""
         if not looks_english(norm.cues):
             return _Vetted(None, "does not look English")
-        if hash_exact:
-            final, detail = norm, "matched by hash; not aligned"
-        else:
-            if not names.staged.exists():
-                self._cache_write(names.staged, norm.srt, fsync=True)
-            names.aligned.unlink(missing_ok=True)
-            aligned = self.ctx.align(
-                self.ctx.tools,
-                self.info.path,
-                names.staged,
-                names.aligned,
-                self.settings,
-                self.ctx.reporter,
-                hash_exact=False,
+        if not names.staged.exists():
+            self._cache_write(names.staged, norm.srt, fsync=True)
+        names.aligned.unlink(missing_ok=True)
+        aligned = self.ctx.align(
+            self.ctx.tools,
+            self._speech(),
+            names.staged,
+            names.aligned,
+            self.settings,
+            self.ctx.reporter,
+            label=self.info.path.name,
+        )
+        _log.info(
+            "%s: alignment %s: %s",
+            self.label,
+            "accepted" if aligned.ok else "rejected",
+            _safe(aligned.reason, 200),
+        )
+        if not aligned.ok or aligned.output is None:
+            return _Vetted(None, f"alignment failed: {aligned.reason}", keep=True)
+        final, why = self._reread(aligned.output)
+        if final is None:
+            return _Vetted(None, f"aligned output rejected: {why}")
+        if len(final.cues) * 100 < len(norm.cues) * MIN_CUES_KEPT_PERCENT:
+            return _Vetted(
+                None, f"alignment kept only {len(final.cues)} of {len(norm.cues)} cues", True
             )
-            _log.info(
-                "%s: alignment %s: %s",
-                self.label,
-                "accepted" if aligned.ok else "rejected",
-                _safe(aligned.reason, 200),
-            )
-            if not aligned.ok or aligned.output is None:
-                return _Vetted(None, f"alignment failed: {aligned.reason}", keep=True)
-            reread, why = self._reread(aligned.output)
-            if reread is None:
-                return _Vetted(None, f"aligned output rejected: {why}")
-            final = reread
-            if len(final.cues) * 100 < len(norm.cues) * MIN_CUES_KEPT_PERCENT:
-                return _Vetted(
-                    None, f"alignment kept only {len(final.cues)} of {len(norm.cues)} cues", True
-                )
-            detail = aligned.reason
         problem = self._length_problem(final)
-        return _Vetted(None, problem, keep=True) if problem else _Vetted(final, detail)
+        return _Vetted(None, problem, keep=True) if problem else _Vetted(final, aligned.reason)
 
     def _adopt_final(
         self, provider: str, names: CacheNames, hash_exact: bool
@@ -452,7 +500,7 @@ class _Resolution:
             adopted = self._adopt_final(provider, names, False)
             if adopted is not None:
                 return adopted
-            vetted = self._vet(norm, names, False)
+            vetted = self._vet(norm, names)
             if vetted.cues is None:
                 self._reject_file(provider, vetted.detail)
                 return None
@@ -480,11 +528,11 @@ class _Resolution:
 
     def _unwritable(self, exc: OSError) -> CacheUnwritable:
         reason = f"the subtitle cache folder {_safe(self.cache_dir, 150)} cannot be written"
-        _log.warning("%s: %s (%s)", self.label, reason, type(exc).__name__)
-        return CacheUnwritable(
-            self._record(SubtitleStatus.WANTED, f"{reason} ({type(exc).__name__})"),
-            f"{reason} ({type(exc).__name__})",
-        )
+        # A full drive says what is missing (`strerror` carries no path, `str(exc)` would).
+        full = exc.errno == errno.ENOSPC and exc.strerror
+        reason = f"{reason} ({_safe(exc.strerror, 150) if full else type(exc).__name__})"
+        _log.warning("%s: %s", self.label, reason)
+        return CacheUnwritable(self._record(SubtitleStatus.WANTED, reason), reason)
 
     def _remember(self, file_id: int) -> None:
         """Remember that *file_id* was downloaded (and so possibly counted) and is not wanted
@@ -616,6 +664,7 @@ class _Resolution:
             except OSError as exc:
                 raise self._unwritable(exc) from None
             self._probed = True
+        self._speech()  # last: never spend a download on audio that cannot be checked
         data = self._call(
             lambda: client.download(item, max_bytes=self.settings.subtitle_max_bytes),
             spent=item.file_id,
@@ -665,7 +714,7 @@ class _Resolution:
                 self._remember(item.file_id)
                 raise self._unwritable(exc) from None
         try:
-            vetted = self._vet(norm, names, hash_exact)
+            vetted = self._vet(norm, names)
             if vetted.cues is None:
                 self._reject_online(item.file_id, names, vetted.detail, keep=vetted.keep)
                 return None
@@ -734,8 +783,9 @@ def resolve_subtitle(
     A record that is not WANTED is returned unchanged; a FOUND one whose cache file is still
     there and unchanged too (a missing or changed file makes it WANTED again, keeping its
     `tried_ids`). Nothing accepted gives UNAVAILABLE with the reasons, except without a client
-    (no credentials), which leaves it WANTED so that adding credentials later retries. A
-    multi-part film is UNCLEAR. See the module docstring for the exceptions.
+    (no credentials), which leaves it WANTED so that adding credentials later retries. Audio that
+    cannot be used to check a candidate gives UNAVAILABLE (`UNCHECKABLE_PREFIX`). A multi-part
+    film is UNCLEAR. See the module docstring for the exceptions.
     """
     if sub.status not in (SubtitleStatus.WANTED, SubtitleStatus.FOUND):
         return sub

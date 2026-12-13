@@ -63,6 +63,11 @@ def cache_names(cache_dir: Path, key: str, provider: str, ident: str) -> CacheNa
     )
 
 
+def speech_cache_path(cache_dir: Path, key: str) -> Path:
+    """Where the speech data of one video is kept (see `subtitles.speech`)."""
+    return cache_dir / f"{key}-speech.npz"
+
+
 def discard(*paths: Path) -> None:
     """Remove the resolver's own intermediate files; a failure is not worth an error."""
     for path in paths:
@@ -209,7 +214,7 @@ def _has_marker(folder: str) -> bool:
 
 
 def sweep_align_workdirs(cache_dir: Path) -> int:
-    """Remove the work folders ffsubsync runs left in *cache_dir* (killed runs) and count them.
+    """Remove the work folders killed runs (ffsubsync, audio reads) left in *cache_dir*; count them.
 
     Only direct children that are real folders named with the align work prefix and holding the
     marker file `align.ALIGN_MARKER` (so they are ours) are removed; files, links, junctions,

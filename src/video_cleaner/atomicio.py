@@ -1,6 +1,6 @@
 """Write a file so readers only ever see the old content or the complete new content.
 
-The text goes to a temporary file beside the target (same folder, so the final move is a
+The content goes to a temporary file beside the target (same folder, so the final move is a
 rename on one volume) and is moved over the target with `os.replace`. On any failure the
 temporary file is removed, the previous file stays as it was, and the error propagates
 unchanged: callers turn it into their own error (or, like the survey, retry another name when
@@ -17,6 +17,7 @@ import stat
 import tempfile
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import IO
 
 
 def write_text_atomic(
@@ -29,11 +30,16 @@ def write_text_atomic(
     the codec error handler: ``"backslashreplace"`` keeps file names with undecodable bytes
     writable; the default ``"strict"`` raises `UnicodeEncodeError` instead.
     """
+    write_bytes_atomic(path, text.encode("utf-8", errors), fsync=fsync)
+
+
+def write_bytes_atomic(path: Path, data: bytes, *, fsync: bool = False) -> None:
+    """Write *data* to *path*, atomically; the folder and *fsync* as in `write_text_atomic`."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", errors=errors, newline="") as fh:
-            fh.write(text)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
             if fsync:
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -55,15 +61,25 @@ def read_bytes_capped(path: Path, max_bytes: int, *, regular_only: bool = False)
     With *regular_only* the file that was opened must be a regular file and the very one the path
     names now, not a link: a path found by a folder listing may have been swapped for a link to
     another file since, and opening it follows links. A file that fails the check raises
-    `OSError`; nothing of it is read.
+    `OSError`; nothing of it is read. A FIFO fails it at once, without waiting for a writer.
     """
     if max_bytes < 1:
         raise ValueError("max_bytes must be at least 1")
-    with path.open("rb") as handle:
+    with _open_to_read(path, at_once=regular_only) as handle:
         if regular_only:
             _require_regular(handle.fileno(), path)
         data = handle.read(max_bytes + 1)
     return data if len(data) <= max_bytes else None
+
+
+def _open_to_read(path: Path, *, at_once: bool) -> IO[bytes]:
+    """Open *path* for reading; with *at_once*, a FIFO is not waited on for a writer."""
+    return open(path, "rb", opener=_open_nonblocking) if at_once else path.open("rb")
+
+
+def _open_nonblocking(name: str, flags: int) -> int:
+    # Windows has no such flag, and no FIFOs among its files.
+    return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
 
 
 def _require_regular(fd: int, path: Path) -> None:

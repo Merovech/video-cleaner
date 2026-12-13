@@ -9,10 +9,12 @@ from typing import Any
 
 import pytest
 
+from helpers import call_beside_a_fifo
 from video_cleaner.atomicio import (
     csv_cell,
     csv_cell_value,
     read_bytes_capped,
+    write_bytes_atomic,
     write_csv_atomic,
     write_text_atomic,
 )
@@ -81,6 +83,47 @@ def test_fsync_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: bool)
     write_text_atomic(tmp_path / "out.txt", "x", fsync=flag)
     assert bool(synced) is flag
     assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "x"
+
+
+def test_write_bytes_atomic_writes_the_bytes_and_leaves_no_temp(tmp_path: Path) -> None:
+    target = tmp_path / "sub" / "out.bin"  # missing folder is created
+    write_bytes_atomic(target, b"\x00\r\n\xff")
+    write_bytes_atomic(target, b"\x00new\r\n\xff")
+    assert target.read_bytes() == b"\x00new\r\n\xff"
+    assert _leftovers(target.parent, "out.bin") == []
+
+
+def test_write_bytes_atomic_keeps_the_old_file_when_the_replace_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "out.bin"
+    target.write_bytes(b"old")
+
+    def locked(src: Any, dst: Any) -> None:
+        raise PermissionError(13, "in use", str(dst))
+
+    monkeypatch.setattr(os, "replace", locked)
+    with pytest.raises(PermissionError):
+        write_bytes_atomic(target, b"new")
+    assert target.read_bytes() == b"old"
+    assert _leftovers(tmp_path, "out.bin") == []
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_write_bytes_atomic_fsync_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: bool
+) -> None:
+    synced: list[int] = []
+    real = os.fsync
+
+    def spy(fd: int) -> None:
+        synced.append(fd)
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    write_bytes_atomic(tmp_path / "out.bin", b"x", fsync=flag)
+    assert bool(synced) is flag
+    assert (tmp_path / "out.bin").read_bytes() == b"x"
 
 
 def test_write_csv_atomic(tmp_path: Path) -> None:
@@ -152,6 +195,13 @@ def test_read_bytes_capped_refuses_a_cap_below_one(tmp_path: Path, max_bytes: in
 def test_read_bytes_capped_propagates_os_errors(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         read_bytes_capped(tmp_path / "missing.bin", 5)
+
+
+def test_read_bytes_capped_refuses_a_fifo_without_waiting_for_a_writer(tmp_path: Path) -> None:
+    path = tmp_path / "f.bin"
+
+    with pytest.raises(OSError, match="regular file"):
+        call_beside_a_fifo(path, lambda: read_bytes_capped(path, 5, regular_only=True))
 
 
 def test_read_bytes_capped_never_asks_for_more_than_one_byte_past_the_cap(

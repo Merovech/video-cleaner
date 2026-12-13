@@ -621,3 +621,22 @@ def test_side_data_without_dv_profile_gives_none() -> None:
     data = load_fixture("hevc_4k_hdr10_mkv")
     data["streams"][0]["side_data_list"] = [{"side_data_type": "Mastering display metadata"}]
     assert video_of(parse_ffprobe(data, Path("x.mkv"), SIZE, MTIME)).dv_profile is None
+
+
+# --- audio channel layout ------------------------------------------------------------------
+
+
+def _audio_only_ffprobe(audio_stream: dict[str, Any]) -> dict[str, Any]:
+    stream = {"index": 1, "codec_type": "audio", "codec_name": "ac3", **audio_stream}
+    return {"format": {"duration": "10.0"}, "streams": [stream]}
+
+
+def test_audio_channel_layout_is_recorded() -> None:
+    data = _audio_only_ffprobe({"channel_layout": "5.1(side)"})
+    info = parse_ffprobe(data, Path("/lib/movie.mkv"), SIZE, MTIME)
+    assert [a.channel_layout for a in info.audio] == ["5.1(side)"]
+
+
+def test_audio_channel_layout_defaults_to_empty_when_absent() -> None:
+    info = parse_ffprobe(_audio_only_ffprobe({}), Path("/lib/movie.mkv"), SIZE, MTIME)
+    assert [a.channel_layout for a in info.audio] == [""]

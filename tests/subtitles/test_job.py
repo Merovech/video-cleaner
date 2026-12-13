@@ -18,13 +18,14 @@ import pytest
 
 from helpers import MTIME, make_info
 from media import RecordingReporter
-from resolve_fakes import NOW, FakeAligner, FakeClient, result, srt_bytes
+from resolve_fakes import NOW, FakeAligner, FakeClient, FakeSpeech, result, srt_bytes
 from video_cleaner.config import Settings
 from video_cleaner.consolefmt import Level
 from video_cleaner.probe import MediaInfo, ProbeError
 from video_cleaner.progress import Reporter
 from video_cleaner.state import FileRecord, State, Status, SubtitleRecord, SubtitleStatus
 from video_cleaner.subtitles import job as job_module
+from video_cleaner.subtitles.cache import cache_key, speech_cache_path
 from video_cleaner.subtitles.job import (
     DEADLINE_REACHED,
     INTERRUPTED,
@@ -32,11 +33,13 @@ from video_cleaner.subtitles.job import (
     NOT_ANSWERING,
     JobSummary,
     persist_subtitle,
+    retry_subtitle,
     run_resolve_job,
 )
 from video_cleaner.subtitles.models import QuotaInfo
 from video_cleaner.subtitles.opensubtitles import ProviderError
 from video_cleaner.subtitles.resolve import (
+    AudioFailed,
     CacheUnwritable,
     OnlineFailure,
     QuotaStop,
@@ -217,6 +220,7 @@ class Rig:
             local_index=(),
             client=use,
             align=FakeAligner(),
+            speech=FakeSpeech(),
             now=lambda: NOW,
         )
 
@@ -623,6 +627,62 @@ def test_an_unwritable_cache_stops_the_job_after_the_record_is_kept(rig: Rig) ->
     assert rig.sub(a).tried_ids == (9,)
 
 
+def test_a_film_whose_audio_cannot_be_read_stays_wanted_and_the_job_goes_on(rig: Rig) -> None:
+    a = rig.add("a.mkv", est=2)
+    b = rig.add("b.mkv", est=1)
+    why = "the audio could not be read: reading the audio failed (ToolFailed)"
+    rig.resolver.script["a.mkv"] = AudioFailed(still_wanted(rig.sub(a), why, (9,)), why)
+    summary = rig.run()
+    assert rig.resolver.names == ["a.mkv", "b.mkv"]
+    assert summary.stopped_reason == ""
+    assert (summary.resolved_found, summary.unavailable, summary.skipped) == (1, 0, 1)
+    row = rig.sub(a)
+    assert (row.status, row.reason, row.tried_ids) == (SubtitleStatus.WANTED, why, (9,))
+    assert rig.sub(b).status is SubtitleStatus.FOUND
+    line = rig.reporter.done[0]
+    assert "a.mkv" in line and "the audio could not be read" in line
+    assert "stopped" not in line
+    assert rig.reporter.done_levels[0] is Level.WARN
+
+
+def test_audio_failures_do_not_count_as_online_failures(rig: Rig) -> None:
+    names = ("a.mkv", "b.mkv", "c.mkv", "d.mkv")
+    for n, name in enumerate(names):
+        rig.add(name, est=10 - n)
+        why = "the audio could not be read: x"
+        rig.resolver.script[name] = AudioFailed(still_wanted(rig.sub(rig.library / name), why), why)
+    summary = rig.run()
+    assert rig.resolver.names == list(names)
+    assert summary.stopped_reason == ""
+
+
+def speech_file(rig: Rig, path: Path) -> Path:
+    cache = speech_cache_path(rig.settings.subtitle_cache_dir, cache_key(rig.sub(path)))
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_bytes(b"speech data")
+    return cache
+
+
+@pytest.mark.parametrize("status", [SubtitleStatus.UNAVAILABLE, SubtitleStatus.UNCLEAR])
+def test_retry_forgets_the_films_speech_data(rig: Rig, status: SubtitleStatus) -> None:
+    a = rig.add("a.mkv")
+    b = rig.add("b.mkv")
+    mine, other = speech_file(rig, a), speech_file(rig, b)
+    rig.state.set_subtitle(replace(rig.sub(a), status=status, reason="r"))
+    changed, _ = retry_subtitle(rig.state, a, rig.settings.subtitle_cache_dir)
+    assert changed
+    assert not mine.exists()
+    assert other.exists()
+
+
+def test_a_retry_that_changes_nothing_keeps_the_speech_data(rig: Rig) -> None:
+    a = rig.add("a.mkv")
+    mine = speech_file(rig, a)
+    changed, _ = retry_subtitle(rig.state, a, rig.settings.subtitle_cache_dir)
+    assert not changed
+    assert mine.exists()
+
+
 def test_a_refused_login_turns_the_online_step_off_for_the_rest_of_the_job(rig: Rig) -> None:
     rig.add("a.mkv", est=3)
     rig.add("b.mkv", est=2)
@@ -715,6 +775,19 @@ def test_a_local_find_does_not_reset_the_count_of_failures(rig: Rig) -> None:
         rig.resolver.script[name] = failure(rig, name)
     c = rig.library / "c.mkv"
     rig.resolver.script["c.mkv"] = rig.resolver.found(rig.sub(c), "sidecar")
+    assert rig.run().stopped_reason == NOT_ANSWERING
+
+
+def test_unusable_audio_does_not_reset_the_count_of_failures(rig: Rig) -> None:
+    names = ("a.mkv", "b.mkv", "c.mkv", "d.mkv")
+    for n, name in enumerate(names):
+        rig.add(name, est=10 - n)
+    for name in ("a.mkv", "b.mkv", "d.mkv"):
+        rig.resolver.script[name] = failure(rig, name)
+    c = rig.sub(rig.library / "c.mkv")
+    rig.resolver.script["c.mkv"] = replace(
+        c, status=SubtitleStatus.UNAVAILABLE, reason="timing cannot be checked: no audio"
+    )
     assert rig.run().stopped_reason == NOT_ANSWERING
 
 

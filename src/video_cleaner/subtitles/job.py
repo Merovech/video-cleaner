@@ -14,9 +14,9 @@ a free OpenSubtitles account (20 downloads a day) and for hostile input, so:
   (`persist_subtitle`), because `State.set_subtitle` silently drops such a write.
 - One bad file (a probe that fails, a bug on a hostile subtitle) is logged and skipped. A refused
   login does not end the job: the client is dropped for the rest of it (sidecar and local files
-  are still used) and later files say the login was refused. Only a missing tool, an unwritable
-  cache, a service that keeps failing, a spent allowance, the deadline, the limit and Ctrl+C end
-  the job.
+  are still used) and later files say the login was refused. A film whose audio cannot be read
+  stays wanted. Only a missing tool, an unwritable cache, a service that keeps failing, a spent
+  allowance, the deadline, the limit and Ctrl+C end the job.
 - Before the first file, every FOUND row's cache file is checked (as a run does before it muxes);
   a missing or changed one is sent back to WANTED and looked up again in the same pass.
 - Only the files that turned FOUND are decided again (`survey.redecide_found`); the video is
@@ -50,13 +50,17 @@ from video_cleaner.state import (
 from video_cleaner.subtitles.cache import (
     cache_key,
     check_cache_dir,
+    discard,
     reusable_ids,
+    speech_cache_path,
     sweep_align_workdirs,
 )
 from video_cleaner.subtitles.models import QuotaInfo
 from video_cleaner.subtitles.quota import format_utc, next_reset, quota_usable
 from video_cleaner.subtitles.resolve import (
     LOGIN_REFUSED,
+    UNCHECKABLE_PREFIX,
+    AudioFailed,
     CacheUnwritable,
     OnlineFailure,
     QuotaStop,
@@ -111,9 +115,10 @@ ProbeFn = Callable[[Path, Tools, Reporter], MediaInfo]
 @dataclass(frozen=True)
 class JobSummary:
     """What a job did. *skipped* counts wanted rows it could not or would not work on (no live
-    file, delivered, being processed, decided by a run, changed or unreadable file, an error in
-    one file); *deferred_quota* the files left waiting for the allowance to renew; UNCLEAR
-    outcomes count as *unavailable*. *stopped_reason* is "" when the job ran through."""
+    file, delivered, being processed, decided by a run, changed or unreadable file, audio that
+    could not be read, an error in one file); *deferred_quota* the files left waiting for the
+    allowance to renew; UNCLEAR outcomes count as *unavailable*. *stopped_reason* is "" when the
+    job ran through."""
 
     resolved_found: int
     unavailable: int
@@ -206,9 +211,9 @@ def _remembered(sub: SubtitleRecord, cache_dir: Path) -> str:
 
 def retry_subtitle(state: State, path: Path, cache_dir: Path) -> tuple[bool, str]:
     """Make the UNAVAILABLE or UNCLEAR subtitle of *path* WANTED again (forgetting what was
-    tried); *path* may be a part of a multi-part film. Returns (changed, a line to show), which
-    says how many of the remembered candidates are still kept in *cache_dir* (free to check
-    again)."""
+    tried, and the film's saved speech data); *path* may be a part of a multi-part film. Returns
+    (changed, a line to show), which says how many of the remembered candidates are still kept in
+    *cache_dir* (free to check again)."""
     shown = _printable(path, 300)
     rec = _record_for(state.records(), path)
     if rec is None:
@@ -223,6 +228,7 @@ def retry_subtitle(state: State, path: Path, cache_dir: Path) -> tuple[bool, str
         )
     cost = _remembered(sub, cache_dir)
     state.reset_subtitle(rec.path, rec.size, rec.mtime)
+    discard(speech_cache_path(cache_dir, cache_key(sub)))
     return True, (
         f"{shown}: subtitle {sub.status.value} -> wanted; `subs resolve` looks it up again "
         f"({cost}; a file waiting for a subtitle is skipped by `run`)"
@@ -444,7 +450,10 @@ class _Job:
             plan = self._redecide(rec, info)
         elif outcome.status in (SubtitleStatus.UNAVAILABLE, SubtitleStatus.UNCLEAR):
             self.unavailable += 1
-        if outcome.provider == "opensubtitles" or outcome.status is SubtitleStatus.UNAVAILABLE:
+        answered = outcome.status is SubtitleStatus.UNAVAILABLE and not outcome.reason.startswith(
+            UNCHECKABLE_PREFIX  # this one says nothing about the server
+        )
+        if outcome.provider == "opensubtitles" or answered:
             self.failures = 0  # the server answered
         self._say(tag, rec, self._describe(outcome, plan), self._level(outcome))
 
@@ -513,6 +522,10 @@ class _Job:
             return CACHE_PREFIX + _printable(stop.reason, 300)
         if isinstance(stop, OnlineFailure):
             return self._online_failure(tag, rec, stop)
+        if isinstance(stop, AudioFailed):
+            self.skipped += 1
+            self._say(tag, rec, f"{_printable(stop.reason, 200)}; still wanted", Level.WARN)
+            return ""
         self._say(tag, rec, f"stopped: {_printable(stop.reason)}", Level.WARN)
         return ""
 

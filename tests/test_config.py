@@ -309,7 +309,7 @@ def test_subtitle_defaults(tmp_path: Path) -> None:
     assert s.forced_full_cues_per_hour == 150.0
     assert s.align_max_offset_s == 120.0
     assert s.align_scale_tolerance == 0.05
-    assert s.align_min_score == 0.0
+    assert s.align_min_correlation == 0.25
     assert s.subtitle_max_bytes == 2_000_000
     assert s.subtitle_min_cues == 20
     assert s.subtitle_candidates_per_file == 3
@@ -334,21 +334,21 @@ def test_subtitle_scalars_from_toml_and_env(tmp_path: Path) -> None:
         tmp_path / "c.toml",
         _paths_toml()
         + "forced_full_cues_per_hour = 300\nalign_max_offset_s = 60\n"
-        + "align_scale_tolerance = 0.1\nalign_min_score = 5.5\n"
+        + "align_scale_tolerance = 0.1\nalign_min_correlation = 0.4\n"
         + "subtitle_max_bytes = 1000000\nsubtitle_min_cues = 10\n"
         + "subtitle_candidates_per_file = 5\n",
     )
     s = load_settings(cfg, _env(tmp_path))
     assert (s.forced_full_cues_per_hour, s.align_max_offset_s) == (300.0, 60.0)
-    assert (s.align_scale_tolerance, s.align_min_score) == (0.1, 5.5)
+    assert (s.align_scale_tolerance, s.align_min_correlation) == (0.1, 0.4)
     assert (s.subtitle_max_bytes, s.subtitle_min_cues, s.subtitle_candidates_per_file) == (
         1_000_000,
         10,
         5,
     )
-    s = load_settings(cfg, _env(tmp_path, VC_SUBTITLE_MIN_CUES="30", VC_ALIGN_MIN_SCORE="0"))
+    s = load_settings(cfg, _env(tmp_path, VC_SUBTITLE_MIN_CUES="30", VC_ALIGN_MIN_CORRELATION="0"))
     assert s.subtitle_min_cues == 30
-    assert s.align_min_score == 0.0
+    assert s.align_min_correlation == 0.0
 
 
 def test_local_subtitle_dirs_from_a_toml_array(tmp_path: Path) -> None:
@@ -406,7 +406,6 @@ def test_wrong_subtitle_toml_types_raise(tmp_path: Path, line: str) -> None:
         ("VC_ALIGN_MAX_OFFSET_S", "-1"),
         ("VC_ALIGN_SCALE_TOLERANCE", "-0.01"),
         ("VC_ALIGN_SCALE_TOLERANCE", "1"),
-        ("VC_ALIGN_MIN_SCORE", "-1"),
         ("VC_SUBTITLE_MAX_BYTES", "0"),
         ("VC_SUBTITLE_MIN_CUES", "-1"),
         ("VC_SUBTITLE_CANDIDATES_PER_FILE", "0"),
@@ -416,6 +415,24 @@ def test_wrong_subtitle_toml_types_raise(tmp_path: Path, line: str) -> None:
 def test_invalid_subtitle_values_raise(tmp_path: Path, var: str, value: str) -> None:
     with pytest.raises(ConfigError):
         load_settings(None, _env(tmp_path, **{var: value}))
+
+
+@pytest.mark.parametrize("value", ["1", "-0.1"])
+def test_a_minimum_correlation_outside_its_range_is_refused(tmp_path: Path, value: str) -> None:
+    cfg = _write(tmp_path / "c.toml", _paths_toml() + f"align_min_correlation = {value}\n")
+    with pytest.raises(ConfigError, match=r"align_min_correlation must be within \[0, 1\)"):
+        load_settings(cfg, _env(tmp_path))
+
+
+def test_a_minimum_correlation_of_zero_is_accepted(tmp_path: Path) -> None:
+    cfg = _write(tmp_path / "c.toml", _paths_toml() + "align_min_correlation = 0\n")
+    assert load_settings(cfg, _env(tmp_path)).align_min_correlation == 0.0
+
+
+def test_the_removed_minimum_score_is_an_unknown_key(tmp_path: Path) -> None:
+    cfg = _write(tmp_path / "c.toml", _paths_toml() + "align_min_score = 0\n")
+    with pytest.raises(ConfigError, match=r"unknown key\(s\) in .*: align_min_score;"):
+        load_settings(cfg, _env(tmp_path))
 
 
 def test_a_bad_local_subtitle_dir_names_its_source(tmp_path: Path) -> None:

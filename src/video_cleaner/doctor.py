@@ -24,7 +24,7 @@ from pathlib import Path
 from video_cleaner import credentials as creds
 from video_cleaner.config import Settings, default_config_path
 from video_cleaner.paths import library_overlaps
-from video_cleaner.subtitles import align
+from video_cleaner.subtitles import align, speech
 from video_cleaner.tools import ToolNotFound, locate_tool, run_captured
 
 Runner = Callable[[Sequence[str]], tuple[int, str]]
@@ -125,6 +125,7 @@ class _Doctor:
         credential_store: creds.CredentialStore | None,
         keyring_backend: Callable[[], object | None] | None,
         ffsubsync_runner: align.ProbeRunner | None,
+        detector_runner: align.ProbeRunner | None,
     ) -> None:
         self.settings = settings
         self.env = env
@@ -137,6 +138,7 @@ class _Doctor:
         self.credential_store = credential_store
         self.keyring_backend = keyring_backend
         self.ffsubsync_runner = ffsubsync_runner
+        self.detector_runner = detector_runner
         self.ffmpeg: Path | None = None
 
     def _run(self, cmd: Sequence[str]) -> tuple[int, str]:
@@ -207,6 +209,17 @@ class _Doctor:
         else:
             hint = "run `uv sync`, or `uv pip install ffsubsync`"
             yield Check("ffsubsync", False, f"does not run ({result.detail}); {hint}")
+
+    def speech_detector(self) -> Iterator[Check]:
+        """The speech detector loads its model (subtitle timing needs it, so required)."""
+        name = "speech detector"
+        result = speech.probe_detector(self.detector_runner, self.env)
+        if result.ok:
+            yield Check(name, True, "loads (python -m video_cleaner.subtitles.vad_worker --check)")
+        elif result.timed_out:
+            yield Check(name, False, result.detail)
+        else:
+            yield Check(name, False, f"does not load ({result.detail}); run `uv sync`")
 
     def gpu(self) -> Iterator[Check]:
         code, output = self._run(
@@ -368,6 +381,7 @@ def run_doctor(
     credential_store: creds.CredentialStore | None = None,
     keyring_backend: Callable[[], object | None] | None = None,
     ffsubsync_runner: align.ProbeRunner | None = None,
+    detector_runner: align.ProbeRunner | None = None,
 ) -> list[Check]:
     """Run every environment check and return the results; never raises.
 
@@ -375,7 +389,8 @@ def run_doctor(
     reads when it is given no path. The other
     keyword arguments exist for tests and default to the real system (*credential_store*:
     `credentials.open_store` for *env*; *keyring_backend*: `keyring.get_keyring`;
-    *ffsubsync_runner*: starts the `--help` probe with the aligner's filtered environment).
+    *ffsubsync_runner*: starts the `--help` probe with the aligner's filtered environment;
+    *detector_runner*: starts the detector's `--check` probe with the detector's environment).
     """
     environ: Mapping[str, str] = os.environ if env is None else env
     doc = _Doctor(
@@ -390,11 +405,13 @@ def run_doctor(
         credential_store,
         keyring_backend,
         ffsubsync_runner,
+        detector_runner,
     )
     groups: list[tuple[str, Callable[[], Iterator[Check]]]] = [
         ("python", doc.python),
         ("ffmpeg", doc.ffmpeg_and_tools),
         ("ffsubsync", doc.ffsubsync),
+        ("speech detector", doc.speech_detector),
         ("gpu", doc.gpu),
         ("scratch space", doc.scratch_space),
         ("library_root", doc.library_root),
