@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import io
+import itertools
 import logging
 import shutil
 import struct
@@ -964,7 +965,7 @@ def timeline_diagnosis(media: Path, samples: npt.NDArray[np.float64]) -> str:  #
         check=False,
     )
     times = [float(x) for x in probed.stdout.split() if x.replace(".", "", 1).isdigit()]
-    jumps = [(a, b) for a, b in zip(times, times[1:], strict=False) if b - a > 1.0]
+    jumps = [(a, b) for a, b in itertools.pairwise(times) if b - a > 1.0]
     version = subprocess.run(  # noqa: S603
         [str(tools.ffmpeg), "-version"], capture_output=True, text=True, check=False
     ).stdout.splitlines()[0]
