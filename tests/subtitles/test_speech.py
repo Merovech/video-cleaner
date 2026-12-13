@@ -945,48 +945,35 @@ def loudness(samples: npt.NDArray[np.float64], start_s: float, end_s: float) -> 
     return float(np.sqrt(np.mean(part**2)))
 
 
-def timeline_diagnosis(media: Path, samples: npt.NDArray[np.float64]) -> str:  # DIAGNOSTIC
-    tools = locate_tools()
+def audio_jumps(media: Path) -> list[tuple[float, float]]:
+    """The places where the first audio stream's packet times jump by more than a second."""
     probed = subprocess.run(  # noqa: S603
         [
-            str(tools.ffprobe),
-            "-v",
-            "error",
-            "-select_streams",
-            "a",
-            "-show_entries",
-            "packet=pts_time",
-            "-of",
-            "csv=p=0",
-            str(media),
+            str(locate_tools().ffprobe), "-v", "error", "-select_streams", "a",
+            "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(media),
         ],
         capture_output=True,
         text=True,
-        check=False,
-    )
-    times = [float(x) for x in probed.stdout.split() if x.replace(".", "", 1).isdigit()]
-    jumps = [(a, b) for a, b in itertools.pairwise(times) if b - a > 1.0]
-    version = subprocess.run(  # noqa: S603
-        [str(tools.ffmpeg), "-version"], capture_output=True, text=True, check=False
-    ).stdout.splitlines()[0]
-    profile = [round(loudness(samples, s, s + 1), 3) for s in range(30)]
-    return f"{version}\npackets {len(times)} first {times[:2]} jumps {jumps}\nloudness {profile}"
+        check=True,
+    )  # fmt: skip
+    times = [float(x) for x in probed.stdout.split()]
+    return [(a, b) for a, b in itertools.pairwise(times) if b - a > 1.0]
 
 
 @pytest.mark.integration
 def test_the_wav_keeps_the_video_timeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Audio that starts 5 s late and has a 5 s hole: silent at 0-5 s and 15-20 s of the video.
-    # Uncompressed audio, because an encoder with a fixed frame size (ac3) lets some ffmpeg
-    # versions (Ubuntu's 6.x) join the frames either side of the hole and close it.
+    # The hole is made by moving the later frames' timestamps, not by dropping frames: dropping
+    # them with `aselect` leaves no hole in Ubuntu's ffmpeg 8.0 (every frame was kept there).
     data, heard, printed = real_ffmpeg_read(
         tmp_path,
         monkeypatch,
         [
             "-f", "lavfi", "-i", "color=c=black:s=160x120:r=10:d=30",
             "-itsoffset", "5",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=25",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=20",
             "-map", "0:v", "-map", "1:a",
-            "-af", "aselect='not(between(t,15,20))'",
+            "-af", "asetpts='if(gte(N/SR,10),PTS+5/TB,PTS)'",
             "-c:v", "mpeg4", "-c:a", "pcm_s16le",
         ],
     )  # fmt: skip
@@ -994,7 +981,7 @@ def test_the_wav_keeps_the_video_timeline(tmp_path: Path, monkeypatch: pytest.Mo
     assert printed == ""  # anything printed would make a failed check look like a failed read
     samples = read_wav(heard)
     assert len(samples) / 16_000 == pytest.approx(30.0, abs=0.1)
-    print(timeline_diagnosis(tmp_path / "library" / "clip.mkv", samples))  # DIAGNOSTIC, remove
+    assert audio_jumps(tmp_path / "library" / "clip.mkv"), "the generated file has no hole"
     for start, end in ((1, 4), (16, 19)):
         assert loudness(samples, start, end) < 0.001
     for start, end in ((8, 13), (22, 28)):
