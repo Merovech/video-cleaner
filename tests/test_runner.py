@@ -3502,3 +3502,14 @@ def test_an_interrupted_run_is_recorded(settings: Settings, state: State) -> Non
         _run(settings, state, fakes)
     last = state.last_run()
     assert last is not None and last.endswith("interrupted")
+
+
+def test_a_scratch_folder_that_cannot_be_used_is_refused_and_recorded(
+    settings: Settings, state: State
+) -> None:
+    _plan(state, _source(settings, "a.avi"))
+    settings.scratch_dir.write_text("a file, not a folder")
+    with pytest.raises(RunRefused, match="cannot use the scratch folder"):
+        _run(settings, state, Fakes())
+    last = state.last_run()
+    assert last is not None and "failed: cannot use the scratch folder" in last

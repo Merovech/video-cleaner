@@ -30,7 +30,7 @@ from video_cleaner.logging_setup import printable
 from video_cleaner.manifest import ManifestEntry, check_unchanged
 from video_cleaner.multipart import find_part_groups
 from video_cleaner.paths import record_key
-from video_cleaner.state import FileRecord, State, Status, SubtitleStatus
+from video_cleaner.state import IN_PROGRESS, FileRecord, State, Status, SubtitleStatus
 
 PLAN_CSV = "plan.csv"
 PLAN_HASH = "plan.hash"
@@ -278,15 +278,18 @@ def plan_hash(report: PlanReport) -> str:
 def queue_order(records: Iterable[FileRecord]) -> list[FileRecord]:
     """The order a run takes *records* in: new work before retries, then the largest expected
     saving first (equal savings keep the order given)."""
-    return sorted(records, key=lambda r: (r.status is Status.RETRY, -r.est_saving_bytes))
+    return sorted(records, key=lambda r: (r.status is not Status.PENDING, -r.est_saving_bytes))
 
 
 def _split_queue(state: State) -> tuple[list[FileRecord], int]:
     """The files a run started now would work on, in order, and how many more it would leave out
-    because their subtitle is still to be looked up."""
+    because their subtitle is still to be looked up. A file in progress counts as a retry: that
+    is what a run makes of one an interrupted run left behind."""
     wanted = {record_key(sub) for sub in state.wanted_subtitles()}
     queued = [
-        rec for rec in state.records(Status.PENDING, Status.RETRY) if rec.decision in WORK_DECISIONS
+        rec
+        for rec in state.records(Status.PENDING, Status.RETRY, *IN_PROGRESS)
+        if rec.decision in WORK_DECISIONS
     ]
     ready = [rec for rec in queued if record_key(rec) not in wanted]
     return queue_order(ready), len(queued) - len(ready)
@@ -366,6 +369,17 @@ def _tally(counts: Counter[str]) -> str:
     return ", ".join(f"{n} {name}" for name, n in sorted(counts.items()))
 
 
+def _new_joins(old: dict[str, _Accepted], new: dict[str, _Accepted]) -> tuple[str, ...]:
+    """The films in *new* that would be joined from parts and were not in *old*, by name: nobody
+    reviews an accepted plan, and two films can be mistaken for the parts of one."""
+    joins = [
+        printable(row.join)
+        for path, row in new.items()
+        if row.join and (path not in old or old[path].parts != row.parts)
+    ]
+    return (f"{counted(len(joins), 'new join')} ({', '.join(joins)})",) if joins else ()
+
+
 def _differences(old: dict[str, _Accepted], new: dict[str, _Accepted]) -> tuple[str, ...]:
     parts: list[str] = []
     added = [row for path, row in new.items() if path not in old]
@@ -389,14 +403,7 @@ def _differences(old: dict[str, _Accepted], new: dict[str, _Accepted]) -> tuple[
     )
     if subtitles:
         parts.append(_tally(subtitles))
-    joins = [
-        row.join
-        for path, row in new.items()
-        if row.join and (path not in old or old[path].parts != row.parts)
-    ]
-    if joins:
-        parts.append(f"{counted(len(joins), 'new join')} ({', '.join(joins)})")
-    return tuple(parts)
+    return (*parts, *_new_joins(old, new))
 
 
 def accept_plan(state: State, report: PlanReport) -> PlanChanges:
@@ -407,7 +414,7 @@ def accept_plan(state: State, report: PlanReport) -> PlanChanges:
     before = _stored_rows(state.plan_content())
     changed = digest != state.plan_acknowledged()
     if before is None:
-        parts = tuple(f"{report.counts[a]} {a}" for a in _TOTALS_ORDER)
+        parts = (*(f"{report.counts[a]} {a}" for a in _TOTALS_ORDER), *_new_joins({}, rows))
     else:
         parts = _differences(before, rows)
     content = json.dumps({path: astuple(row) for path, row in rows.items()}, ensure_ascii=True)

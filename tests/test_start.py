@@ -7,7 +7,8 @@ and the subtitle job are faked.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -16,11 +17,16 @@ import pytest
 from typer.testing import CliRunner
 
 from test_runner import Fakes, _cli_config, _info, _source
-from video_cleaner import calibrate, credentials, planning, runner, survey
+from video_cleaner import attended, calibrate, credentials, planning, power, runner, survey
 from video_cleaner import cli as cli_module
 from video_cleaner.config import Settings, load_settings
-from video_cleaner.instancelock import instance_lock, lock_path_for, subs_lock_path_for
-from video_cleaner.probe import MediaInfo
+from video_cleaner.instancelock import (
+    AlreadyRunning,
+    instance_lock,
+    lock_path_for,
+    subs_lock_path_for,
+)
+from video_cleaner.probe import MediaInfo, ProbeError
 from video_cleaner.state import State, Status, SubtitleRecord, SubtitleStatus
 from video_cleaner.subtitles import align, speech
 from video_cleaner.subtitles import job as job_module
@@ -45,6 +51,7 @@ class Rig:
         self.job_calls: list[dict[str, Any]] = []
         self.probed: list[Path] = []
         self.sweeps = 0
+        self.subs_lock_held_at_accept: bool | None = None
 
         real_survey, real_queue = survey.run_survey, runner.run_queue
 
@@ -58,6 +65,11 @@ class Rig:
 
         def accept(*args: Any) -> planning.PlanChanges:
             self.steps.append("plan")
+            try:
+                with instance_lock(subs_lock_path_for(self.settings.state_db)):
+                    self.subs_lock_held_at_accept = False
+            except AlreadyRunning:
+                self.subs_lock_held_at_accept = True
             return real_accept(*args)
 
         real_accept = planning.accept_plan
@@ -103,8 +115,16 @@ class Rig:
         state.record_calibration_sweep()
         return []
 
-    def at_a_terminal(self, answers: str) -> str:
-        self.monkeypatch.setattr(cli_module, "_attended", lambda: True)
+    def at_a_terminal(self, answers: str, *, there: Sequence[bool] = (True, True)) -> str:
+        """A terminal, and whether somebody presses Enter each time `start` waits for that."""
+        presses = iter(there)
+
+        def wait_for_enter(seconds: float) -> bool:
+            self.steps.append("wait")
+            return next(presses)
+
+        self.monkeypatch.setattr(cli_module, "_has_terminal", lambda: True)
+        self.monkeypatch.setattr(attended, "wait_for_enter", wait_for_enter)
         return answers
 
     def film(self, name: str = "a.avi", size: int = 1000) -> Path:
@@ -188,8 +208,32 @@ def test_without_a_wanted_subtitle_nothing_is_looked_up(
 def test_plan_csv_shows_the_accepted_plan(rig: Rig) -> None:
     rig.film()
     rig.start()
-    csv_path = rig.settings.state_db.parent / planning.PLAN_CSV
-    assert "a.avi" in csv_path.read_text(encoding="utf-8")
+    folder = rig.settings.state_db.parent
+    assert "a.avi" in (folder / planning.PLAN_CSV).read_text(encoding="utf-8")
+    with rig.state() as state:
+        assert planning.read_plan_hash(folder / planning.PLAN_HASH) == state.plan_acknowledged()
+
+
+def test_the_plan_is_accepted_before_another_lookup_can_change_it(rig: Rig) -> None:
+    rig.film()
+    rig.start()
+    assert rig.subs_lock_held_at_accept is True
+
+
+def test_the_pc_is_kept_awake_from_the_survey_to_the_end(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @contextmanager
+    def keep_awake() -> Iterator[None]:
+        rig.steps.append("awake")
+        yield
+        rig.steps.append("may sleep")
+
+    monkeypatch.setattr(power, "keep_awake", keep_awake)
+    rig.film()
+    rig.start()
+    assert rig.steps[0] == "awake" and rig.steps[-1] == "may sleep"
+    assert "run" in rig.steps
 
 
 def test_a_plan_csv_open_in_another_program_costs_no_run(
@@ -320,6 +364,7 @@ def test_a_bad_stop_time_exits_2_before_anything(rig: Rig) -> None:
         JobSummary(0, 0, 1, 0, "quota exhausted until 2030-01-01 00:00 UTC"),
         ToolNotFound("ffsubsync", "not installed"),
         OSError("the subtitle folder is gone"),
+        ValueError("a bug on a hostile subtitle"),
     ],
 )
 def test_a_failed_lookup_does_not_block_encoding(
@@ -377,6 +422,60 @@ def test_an_unreachable_library_exits_1_and_changes_nothing(rig: Rig) -> None:
     assert result.exit_code == 1
     assert "unreachable" in _flat(result)
     assert rig.steps == []
+    with rig.state() as state:
+        last = state.last_run()
+    assert last is not None and "failed: the library" in last
+
+
+def test_when_no_file_can_be_read_nothing_is_run_or_flagged(rig: Rig) -> None:
+    film = rig.film("a.avi")
+    assert rig.start().exit_code == 0
+    new = rig.film("b.avi")
+
+    def broken(path: Path, tools: Tools, reporter: Any) -> MediaInfo:
+        raise ProbeError(path, "ffprobe exited with code 127")
+
+    rig._probe = broken  # type: ignore[method-assign]
+    rig.steps.clear()
+    result = rig.start()
+    assert result.exit_code == 1
+    text = _flat(result)
+    assert "none of the 2 files could be read" in text and "code 127" in text
+    assert rig.steps == ["survey"]
+    assert rig.status(film) is Status.COMPLETED
+    with rig.state() as state:
+        assert state.get(new) is None
+
+
+@pytest.mark.parametrize("folder", ["scratch_dir", "completed_dir"])
+def test_an_unusable_output_folder_is_found_before_the_survey(rig: Rig, folder: str) -> None:
+    rig.film()
+    getattr(rig.settings, folder).write_text("a file, not a folder")
+    result = rig.start()
+    assert result.exit_code == 1, result.output
+    assert "Traceback" not in result.output and result.exception.__class__ is SystemExit
+    assert rig.steps == []
+    with rig.state() as state:
+        last = state.last_run()
+    assert last is not None and "failed: " in last
+
+
+def test_path_may_name_the_library_through_an_alias(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.film("in/a.avi")
+    seen: list[Path] = []
+    real = runner.library_spelling
+
+    def spelling(only: Path, root: Path) -> Path:
+        seen.append(only)
+        return real(root / "in", root)
+
+    monkeypatch.setattr(runner, "library_spelling", spelling)
+    result = rig.start("--path", str(Path("M:/in")))
+    assert result.exit_code == 0, result.output
+    assert seen[0] == Path("M:/in")
+    assert rig.job_calls[0]["only"] == rig.settings.library_root / "in"
 
 
 def test_a_library_without_videos_exits_1(rig: Rig) -> None:
@@ -393,6 +492,16 @@ def test_a_run_that_stops_on_a_problem_exits_1(rig: Rig) -> None:
     result = rig.start()
     assert result.exit_code == 1
     assert "manifest unreadable" in _flat(result)
+    assert rig.steps == []  # known before anything long is started
+
+
+def test_a_problem_during_the_run_exits_1(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    rig.film()
+    stopped = runner.RunSummary(0, 0, 0, 0, 0, False, "scratch full")
+    monkeypatch.setattr(runner, "run_queue", lambda *_a, **_k: stopped)
+    result = rig.start()
+    assert result.exit_code == 1
+    assert "Run stopped: scratch full" in _flat(result)
 
 
 def test_outputs_in_the_library_are_refused_before_anything_is_created(tmp_path: Path) -> None:
@@ -462,7 +571,15 @@ def test_unattended_without_a_calibration_it_exits_2_and_names_the_command(
 def test_at_a_terminal_it_calibrates_asks_and_goes_on(new_install: Rig) -> None:
     result = new_install.start(answers=new_install.at_a_terminal("95\n24\ny\n"))
     assert result.exit_code == 0, result.output
-    assert new_install.steps == ["survey", "calibrate", "subtitles", "plan", "run"]
+    assert new_install.steps == [
+        "wait",
+        "survey",
+        "calibrate",
+        "wait",
+        "subtitles",
+        "plan",
+        "run",
+    ]
     assert "THE TABLE" in result.output
     with new_install.state() as state:
         assert state.calibration() == (95.0, 24)
@@ -484,9 +601,36 @@ def test_declining_encodes_nothing_and_the_next_start_does_not_sweep_again(
     assert "run" not in new_install.steps
     with new_install.state() as state:
         assert state.calibration() is None
-    again = new_install.start(answers="95\n24\ny\n")
+    new_install.steps.clear()
+    again = new_install.start(answers=new_install.at_a_terminal("95\n24\ny\n"))
     assert again.exit_code == 0, again.output
     assert new_install.sweeps == 1
+    assert new_install.steps[:2] == ["wait", "survey"]  # asked at once, not after the survey
+
+
+@pytest.mark.parametrize("there", [(False,), (True, False)])
+def test_a_terminal_with_nobody_at_it_never_waits_forever(
+    new_install: Rig, there: tuple[bool, ...]
+) -> None:
+    result = new_install.start(answers=new_install.at_a_terminal("", there=there))
+    assert result.exit_code == 2, result.output
+    assert new_install.steps[-1] == "wait"
+    assert ("survey" in new_install.steps) is there[0]
+    with new_install.state() as state:
+        assert state.calibration() is None
+
+
+def test_an_approval_the_config_no_longer_allows_is_asked_before_the_survey(rig: Rig) -> None:
+    rig.film()
+    with rig.state() as state:
+        state.record_calibration_sweep()
+        state.approve_calibration(94.5, 5)  # below crf_min
+    (rig.settings.state_db.parent / calibrate.CALIBRATION_TXT).write_text("THE TABLE\n")
+    assert rig.start().exit_code == 2
+    result = rig.start(answers=rig.at_a_terminal("95\n24\ny\n"))
+    assert result.exit_code == 0, result.output
+    assert rig.steps[:2] == ["wait", "survey"]
+    assert rig.sweeps == 0
 
 
 # --- run stays strict, status says where things are ----------------------------------------------

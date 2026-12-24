@@ -652,3 +652,21 @@ def test_a_join_that_gains_a_part_is_a_new_join(state: State) -> None:
             _add(state, member, "leave_alone", ("part of group Kill Bill.mkv",))
         changes = _accept(state)
     assert "1 new join (Kill Bill.mkv)" in changes.describe()
+
+
+def test_the_first_accepted_plan_names_its_joins(state: State) -> None:
+    _populate(state)
+    assert "1 new join (Kill Bill.mkv)" in _accept(state).describe()
+
+
+def test_join_names_are_safe_to_print(state: State) -> None:
+    part1, part2 = LIB / "Kill\u202e Bill pt1.avi", LIB / "Kill\u202e Bill pt2.avi"
+    _add(state, part1, "encode", ("x",), parts=(part1, part2))
+    text = _accept(state).describe()
+    assert "new join" in text and "\u202e" not in text
+
+
+def test_an_interrupted_file_is_still_in_the_queue(state: State) -> None:
+    _add(state, ENC, "encode", ("x",), est=10)
+    state.set_status(ENC, Status.ENCODING)
+    assert planning.queue_line(state) == "Queue: 1 file left; next: Heat (1995).avi"

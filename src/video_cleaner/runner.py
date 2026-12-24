@@ -32,6 +32,7 @@ The stages are injectable through `Pipeline`; its defaults are the real implemen
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import logging
@@ -39,9 +40,11 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import subprocess  # nosec B404
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -93,6 +96,7 @@ from video_cleaner.state import (
     FileRecord,
     StaleRecord,
     State,
+    StateError,
     Status,
     SubtitleRecord,
     SubtitleStatus,
@@ -428,6 +432,81 @@ def apply_calibration(settings: Settings, state: State) -> Settings:
     return dataclasses.replace(settings, vmaf_target=vmaf_target, crf_max=crf_max)
 
 
+# --- before a run ----------------------------------------------------------------------------
+
+
+def library_spelling(only: Path, root: Path) -> Path:
+    """*only* spelled the way the records are (under *root*, the library), resolved once.
+
+    `--path` may name the library through an alias (a mapped drive for the share); the
+    records use the library root's spelling. Resolving here, once, keeps the per-record
+    scope test string-only (no NAS round trip per record).
+    """
+    if is_under(only, root):
+        relative = os.path.relpath(path_key(only), path_key(root))
+        return root if relative == os.curdir else root / relative
+    return only
+
+
+def usable_scratch(settings: Settings) -> Path:
+    """The tool's own scratch folder, created if needed; `RunRefused` if it cannot be used."""
+    try:
+        return prepare_tool_scratch(settings.scratch_dir)
+    except ScratchNotOurs as exc:
+        raise RunRefused(str(exc)) from None
+    except OSError as exc:
+        raise RunRefused(f"cannot use the scratch folder {settings.scratch_dir}: {exc}") from exc
+
+
+def _manifest_entries(manifest: Path) -> list[ManifestEntry]:
+    try:
+        return read_manifest(manifest)
+    except FileNotFoundError:
+        return []
+    except (ManifestError, OSError) as exc:
+        raise _ManifestTrouble(f"{STOP_MANIFEST_UNREADABLE}: {exc}") from exc
+
+
+def delivery_problem(settings: Settings) -> str:
+    """Before any copy: can results be delivered at all? Returns a stop reason or ""."""
+    folder = settings.completed_dir
+    manifest = folder / MANIFEST_NAME
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        fd, probe_name = tempfile.mkstemp(dir=folder, prefix=".write-check-")
+        os.close(fd)
+        os.unlink(probe_name)
+    except OSError as exc:
+        return f"{STOP_COMPLETED_NOT_WRITABLE}: {exc}"
+    try:
+        _manifest_entries(manifest)
+    except _ManifestTrouble as exc:
+        return str(exc)
+    if manifest.exists():
+        try:
+            # Opening for append changes nothing but fails if the file is locked/read-only.
+            with open(manifest, "a", encoding="utf-8"):
+                pass
+        except OSError as exc:
+            return f"{STOP_MANIFEST_NOT_WRITABLE}: {exc}"
+    return ""
+
+
+@contextmanager
+def recorded_end(state: State, interrupted: str = "interrupted") -> Iterator[None]:
+    """Record (`State.last_run`) that the block was interrupted or failed, so that `status`
+    never shows an older success instead."""
+    try:
+        yield
+    except KeyboardInterrupt:
+        state.record_last_run(interrupted)
+        raise
+    except Exception as exc:
+        with contextlib.suppress(sqlite3.Error, StateError):  # never mask the original error
+            state.record_last_run(f"failed: {printable(exc, 200)}")
+        raise
+
+
 # --- the run -------------------------------------------------------------------------------
 
 
@@ -468,12 +547,9 @@ class _Runner:
         self.pipeline = pipeline
         self.deadline = deadline
         self.only = only
-        self.scope = None if only is None else self._scope_for(only)
+        self.scope = None if only is None else library_spelling(only, settings.library_root)
         self.now = now
-        try:
-            self.scratch_root = prepare_tool_scratch(settings.scratch_dir)
-        except ScratchNotOurs as exc:
-            raise RunRefused(str(exc)) from None
+        self.scratch_root = usable_scratch(settings)
         self.scratch = ScratchManager(self.scratch_root, settings.scratch_cap_bytes)
         self.prefetcher = pipeline.prefetcher(self.scratch, _BackgroundReporter())
         self.prefetched: Path | None = None
@@ -485,19 +561,6 @@ class _Runner:
         self.bytes_saved = 0
 
     # -- selection ------------------------------------------------------------------------
-
-    def _scope_for(self, only: Path) -> Path:
-        """*only* spelled the way the records are (under ``library_root``), resolved once.
-
-        `--path` may name the library through an alias (a mapped drive for the share); the
-        records use the library root's spelling. Resolving here, once, keeps the per-record
-        scope test string-only (no NAS round trip per record).
-        """
-        root = self.settings.library_root
-        if is_under(only, root):
-            relative = os.path.relpath(path_key(only), path_key(root))
-            return root if relative == os.curdir else root / relative
-        return only
 
     def in_scope(self, rec: FileRecord) -> bool:
         if self.scope is None:
@@ -766,35 +829,7 @@ class _Runner:
         return self.settings.completed_dir / MANIFEST_NAME
 
     def _read_manifest(self) -> list[ManifestEntry]:
-        try:
-            return read_manifest(self._manifest_path)
-        except FileNotFoundError:
-            return []
-        except (ManifestError, OSError) as exc:
-            raise _ManifestTrouble(f"{STOP_MANIFEST_UNREADABLE}: {exc}") from exc
-
-    def check_delivery(self) -> str:
-        """Before any copy: can results be delivered at all? Returns a stop reason or ""."""
-        folder = self.settings.completed_dir
-        try:
-            folder.mkdir(parents=True, exist_ok=True)
-            fd, probe_name = tempfile.mkstemp(dir=folder, prefix=".write-check-")
-            os.close(fd)
-            os.unlink(probe_name)
-        except OSError as exc:
-            return f"{STOP_COMPLETED_NOT_WRITABLE}: {exc}"
-        try:
-            self._read_manifest()
-        except _ManifestTrouble as exc:
-            return str(exc)
-        if self._manifest_path.exists():
-            try:
-                # Opening for append changes nothing but fails if the file is locked/read-only.
-                with open(self._manifest_path, "a", encoding="utf-8"):
-                    pass
-            except OSError as exc:
-                return f"{STOP_MANIFEST_NOT_WRITABLE}: {exc}"
-        return ""
+        return _manifest_entries(self._manifest_path)
 
     def _drop_manifest_row(self, target: Path) -> None:
         """Remove *target*'s row again after its delivery failed (best effort)."""
@@ -1329,24 +1364,23 @@ def run_queue(
         raise PlanNotAcknowledged(planning.PLAN_CHANGED)
     settings = apply_calibration(settings, state)
     refuse_outputs_in_library(settings)
-    with instance_lock(lock_path_for(settings.state_db), held=lock_held):
-        try:
-            summary = _run_locked(
-                settings,
-                tools,
-                state,
-                reporter,
-                pipeline,
-                deadline,
-                only,
-                now,
-                current_log,
-                include_unresolved,
-                acknowledged,
-            )
-        except KeyboardInterrupt:
-            state.record_last_run("interrupted")
-            raise
+    with (
+        instance_lock(lock_path_for(settings.state_db), held=lock_held),
+        recorded_end(state),
+    ):
+        summary = _run_locked(
+            settings,
+            tools,
+            state,
+            reporter,
+            pipeline,
+            deadline,
+            only,
+            now,
+            current_log,
+            include_unresolved,
+            acknowledged,
+        )
         state.record_last_run(
             f"{summary.outcome}; completed {summary.completed}, saved {gib(summary.bytes_saved)}"
         )
@@ -1397,7 +1431,7 @@ def _run_locked(
     if not os.path.isdir(settings.library_root):
         _log.error("library root %s is unreachable; nothing started", settings.library_root)
         return runner.summary(False, STOP_LIBRARY_UNREACHABLE)
-    problem = runner.check_delivery() or runner.reconcile()
+    problem = delivery_problem(settings) or runner.reconcile()
     if problem:
         _log.error("run stopped before any file: %s", problem)
         return runner.summary(False, problem)

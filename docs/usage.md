@@ -48,36 +48,41 @@ below, and the next `start` carries on where the last one stopped:
 
 1. **Check** the library, the output folders and the calibration.
 2. **Survey** the library. A forced subtitle track is read from start to end only once per version
-   of its file, so this takes seconds per hundred files after the first time.
+   of its file, so this takes seconds per hundred files after the first time. (When that read had a
+   problem, a disk error or no end after ten minutes, it is repeated after a week.)
 3. **Look up the subtitles** that are still wanted. A problem here (the service is down, the day's
    downloads are used up, the aligner does not start) is a `[WARN]` line, not a stop: files that
    still wait for a subtitle are left out and the others are encoded.
 4. **Accept the plan.** `start` does not ask. It writes `plan.csv`, prints how the plan differs from
    the last accepted one (`Plan: 2 new (2 encode), 1 encode -> leave_alone; accepted, see ...`) and
-   logs the same line. Look for new joins in it: two films called "Part 1" and "Part 2" can be
-   mistaken for one film in two files.
+   logs the same line. Look for new joins in it (the first plan names all of them): two films
+   called "Part 1" and "Part 2" can be mistaken for one film in two files.
 5. **Encode**, biggest expected saving first, until the queue is empty or the stop time comes.
 
 It ends with what was done, how many files are left and which one is next; `status` opens with the
-same two facts.
+same two facts, and with the reason when the last `start` or `run` failed.
 
 **Stopping.** The time of `--until` (or `--max-hours N`) applies to the survey, the lookups and the
 encodes. A film that is being encoded, or whose subtitle is being looked up, is finished first, so a
-long film can run hours past the time. Ctrl+C stops at once; that film is then encoded from the
-beginning on the next `start`.
+long film can run hours past the time. Ctrl+C stops at once; that film stays in the queue and is
+encoded from the beginning later, after the films that were not started yet.
 
 **The first time**, `start` also needs a calibration: it encodes three sample films at four CRFs,
-shows the table and asks for the VMAF target and the highest CRF to use. Without a terminal to ask
-on it exits 2 and names the command instead (see `calibrate` below).
+shows the table and asks for the VMAF target and the highest CRF to use. So that a night started by
+the task scheduler never waits for an answer, it first asks you to press Enter: within a minute at
+the start, and within ten minutes once the samples are ready. Without that, or without a terminal,
+it encodes nothing and exits 2; the samples are kept for the next `start` (or see `calibrate`
+below).
 
 `start` exits with 0 when it finished or stopped on time, 1 when there is a problem to fix (the
-library is unreachable or empty, the scratch disk is full), 2 when it refused to start and 130 after
-Ctrl+C.
+library is unreachable or empty, none of its files can be read, an output folder cannot be used, the
+scratch disk is full), 2 when it refused to start and 130 after Ctrl+C.
 
 ### Step by step
 
 Every step is also a command of its own, for a closer look or a review before anything is encoded.
-`run` is strict where `start` is not: it refuses a plan you have not acknowledged.
+`run` never accepts a plan itself: it refuses one that changed since you acknowledged it, or since a
+`start` accepted it.
 
 1. **`survey`**, and again after you add or replace files.
 2. **`subs resolve`** looks up the wanted subtitles. It may run beside a `run`; a file whose
@@ -98,7 +103,7 @@ activated virtual environment). `--help` works on every command.
 |---|---|
 | `doctor` | Checks the environment and prints one line per check: `[ OK ]`, `[WARN]` (informational check failed) or `[FAIL]` (required check failed). Also prunes old run logs. Exit code 0 when all required checks pass, 1 otherwise. |
 | `start [--until HH:MM] [--max-hours N] [--path X]` | Everything in one go: survey, subtitle lookups, accept the plan, encode; carries on where the last start stopped (see [Daily routine](#daily-routine)). `--path X` limits the lookups and encodes to that file or folder; the survey always covers the whole library. Refused while a `run`, `calibrate`, `subs resolve` or another `start` is running. |
-| `survey [--root X]` | Scans the library (or only folder `X`) read-only and probes every file (codec, resolution, bitrate, HDR, Dolby Vision, subtitles) and stores its OpenSubtitles movie hash. It also classifies each file's own subtitle tracks and stores a subtitle record (see [Subtitles](#subtitles)); for a forced-only English text track it reads the track with ffmpeg to count its cues, once per version of the file. Writes `survey.csv` beside the state database, with the extra columns `english_subtitle` (`embedded`: a full English track is there; `reclassified`: an English track marked forced is dense enough to count as a full one; `none`: no usable English track; `unclear`: see the `unclear` status below; empty: the file gets no subtitle record, for example it cannot be probed or has no video stream) and `subtitle_status` (the stored status, empty when there is no record). Refused while a `subs resolve` is running. |
+| `survey [--root X]` | Scans the library (or only folder `X`) read-only and probes every file (codec, resolution, bitrate, HDR, Dolby Vision, subtitles) and stores its OpenSubtitles movie hash. It also classifies each file's own subtitle tracks and stores a subtitle record (see [Subtitles](#subtitles)); for a forced-only English text track it reads the track with ffmpeg to count its cues, once per version of the file (again after a week when the read had a problem). Writes `survey.csv` beside the state database, with the extra columns `english_subtitle` (`embedded`: a full English track is there; `reclassified`: an English track marked forced is dense enough to count as a full one; `none`: no usable English track; `unclear`: see the `unclear` status below; empty: the file gets no subtitle record, for example it cannot be probed or has no video stream) and `subtitle_status` (the stored status, empty when there is no record). Refused while a `subs resolve` is running. |
 | `plan [--ack] [--retry PATH]` | Dry run: decides per file what will happen (re-encode, remux, leave alone, skip and flag) and projects the savings. Writes `plan.csv` (with a `subtitle` column: each file's subtitle status) and `plan.hash` beside the state database. The hash covers the subtitle status, so it changes when a subtitle is found or a lookup ends. `--ack` acknowledges the plan last written (its hash must still match the current state). `--retry PATH` puts a file a run left alone or flagged back in the queue. |
 | `calibrate --samples N` | Encodes N sample files at CRF 17/20/23/26, scores them with VMAF and writes `calibration.txt` beside the state database and side-by-side clips to `completed_dir\calibration`. |
 | `calibrate --approve --vmaf-target X --crf-max Y` | Approves a VMAF target (`guard_mean_floor` to 100) and a CRF ceiling (`crf_min` to 51). A run uses these instead of the config's `vmaf_target` and `crf_max`. Refused until a `calibrate --samples` sweep has finished. |

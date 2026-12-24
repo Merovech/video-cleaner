@@ -12,10 +12,10 @@ from typing import Annotated, NoReturn
 
 import typer
 
+from video_cleaner import attended, logarchive, planning, power
 from video_cleaner import calibrate as _calibrate
 from video_cleaner import credentials as _credentials
 from video_cleaner import doctor as doctor_mod
-from video_cleaner import logarchive, planning, power
 from video_cleaner import runner as _runner
 from video_cleaner import start as _start
 from video_cleaner import survey as _survey
@@ -526,15 +526,26 @@ def run(
         raise typer.Exit(code=1)
 
 
-def _attended() -> bool:
-    """Whether somebody is there to answer a question."""
+def _has_terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def _ask_calibration(settings: Settings) -> _start.AskApproval:
-    """Shows the calibration table and asks for the two values, until they can be approved."""
+class _AtTheTerminal:
+    """The calibration questions of `start`, for whoever is at the terminal (`_start.Person`)."""
 
-    def ask(table: str) -> tuple[float, int] | None:
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+
+    def is_there(self, within_s: float) -> bool:
+        print_tagged(
+            Level.WARN,
+            "a calibration has to be approved before anything is encoded: press Enter within "
+            f"{within_s:.0f} seconds to do that now",
+        )
+        return attended.wait_for_enter(within_s)
+
+    def approve(self, table: str) -> tuple[float, int] | None:
+        settings = self._settings
         _say(table)
         _say(f"Side-by-side clips: {settings.completed_dir / _calibrate.CLIPS_FOLDER}")
         try:
@@ -551,8 +562,6 @@ def _ask_calibration(settings: Settings) -> _start.AskApproval:
         except typer.Abort:  # Ctrl+C at a prompt
             raise KeyboardInterrupt from None
         return (vmaf_target, crf_max) if approved else None
-
-    return ask
 
 
 @app.command()
@@ -584,7 +593,7 @@ def start(
                 deadline=deadline,
                 only=path,
                 current_log=log_path,
-                ask=_ask_calibration(settings) if _attended() else None,
+                person=_AtTheTerminal(settings) if _has_terminal() else None,
             )
         except _start.StartFailed as exc:
             print_tagged(Level.FAIL, str(exc), stderr=True)
