@@ -1,12 +1,12 @@
 """The resumable run queue: copy, encode or remux, guard, verify and deliver, file by file.
 
-Files are taken PENDING first, then RETRY, biggest estimated saving first. For each one the
-sources are copied to scratch (the next file is prefetched in the background meanwhile), the
-original is re-checked against its state record, and then:
+Files are taken PAUSED first, then PENDING, then RETRY, biggest estimated saving first. For each
+one the sources are copied to scratch (the next file is prefetched in the background meanwhile),
+the original is re-checked against its state record, and then:
 
 * encode: CRF search, a projected saving under ``min_saving`` leaves the file alone; otherwise
-  full encode, mux of the new video with the source's untouched streams, the VMAF window guard
-  and `verify_output`;
+  full encode (in pieces when the film allows that, see `pieces`), mux of the new video with the
+  source's untouched streams, the VMAF window guard and `verify_output`;
 * remux only: mkvmerge with the sources and no new video (every source video stream survives);
 * multi-part: the parts are appended into one combined file first, which is then
   decided, encoded or delivered like a single file.
@@ -22,10 +22,14 @@ A single file that was queued as a remux for its subtitle alone and has none by 
 (the cache went stale and the lookup found nothing, or ``include_unresolved``) is decided again
 without one: it is left alone or flagged, and nothing is delivered.
 
+The stop time and Ctrl+C end a run at any point but during a delivery (`stopping`). The file in
+progress becomes PAUSED, and its encoded pieces stay in scratch for the next run; a crash is found
+and treated the same way when the next run starts.
+
 A verified output is moved to the completed folder and recorded in ``manifest.csv``; scratch is
-released after every file, whatever happened. The library is never written: every output path
-lives under ``scratch_dir`` or ``completed_dir``, and a run refuses to start if any of them is
-under ``library_root``.
+released after every file, whatever happened (but for a paused one). The library is never written:
+every output path lives under ``scratch_dir`` or ``completed_dir``, and a run refuses to start if
+any of them is under ``library_root``.
 
 The stages are injectable through `Pipeline`; its defaults are the real implementations.
 """
