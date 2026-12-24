@@ -17,9 +17,10 @@ from video_cleaner import credentials as _credentials
 from video_cleaner import doctor as doctor_mod
 from video_cleaner import logarchive, planning, power
 from video_cleaner import runner as _runner
+from video_cleaner import start as _start
 from video_cleaner import survey as _survey
 from video_cleaner.config import ConfigError, Settings, default_config_path, load_settings
-from video_cleaner.consolefmt import Level, encodable, gib, print_tagged
+from video_cleaner.consolefmt import Level, counted, encodable, gib, print_tagged
 from video_cleaner.decide import Action
 from video_cleaner.instancelock import AlreadyRunning, instance_lock, subs_lock_path_for
 from video_cleaner.logging_setup import register_secrets, setup_logging
@@ -79,6 +80,16 @@ ProgressOption = Annotated[
         help="Progress display: auto (live bar on a terminal, plain lines otherwise), "
         "rich (always the live bar) or plain (always plain lines).",
     ),
+]
+UntilOption = Annotated[
+    str | None,
+    typer.Option("--until", help="Start no new file after this time of day (HH:MM)."),
+]
+MaxHoursOption = Annotated[
+    float | None, typer.Option("--max-hours", help="Start no new file after N hours.")
+]
+OnlyOption = Annotated[
+    Path | None, typer.Option("--path", help="Only process this file or folder.")
 ]
 LogFileOption = Annotated[
     Path | None,
@@ -424,7 +435,9 @@ def calibrate(
     _say("Approve with `video-cleaner calibrate --approve --vmaf-target X --crf-max Y`.")
 
 
-def _print_run_summary(summary: _runner.RunSummary) -> None:
+def _print_run_summary(
+    summary: _runner.RunSummary, changed_hint: str = "run `plan`, review it, then `plan --ack`"
+) -> None:
     print_tagged(
         Level.INFO,
         f"Run: completed {summary.completed}, left alone {summary.left_alone}, "
@@ -440,30 +453,23 @@ def _print_run_summary(summary: _runner.RunSummary) -> None:
         n = summary.changed_since_start
         print_tagged(
             Level.WARN,
-            f"{n} {'file' if n == 1 else 'files'} changed after the run started (a subtitle was "
-            "found or the plan was updated): run `plan`, review it, then `plan --ack`",
+            f"{counted(n, 'file')} changed after the run started (a subtitle was "
+            f"found or the plan was updated): {changed_hint}",
         )
     if summary.waiting_on_subtitles:
         n = summary.waiting_on_subtitles
         print_tagged(
             Level.INFO,
-            f"{n} {'file' if n == 1 else 'files'} waiting on subtitles were skipped "
+            f"{counted(n, 'file')} waiting on subtitles were skipped "
             "(`run --include-unresolved` runs them without one)",
         )
 
 
 @app.command()
 def run(
-    until: Annotated[
-        str | None,
-        typer.Option("--until", help="Start no new file after this time of day (HH:MM)."),
-    ] = None,
-    max_hours: Annotated[
-        float | None, typer.Option("--max-hours", help="Start no new file after N hours.")
-    ] = None,
-    path: Annotated[
-        Path | None, typer.Option("--path", help="Only process this file or folder.")
-    ] = None,
+    until: UntilOption = None,
+    max_hours: MaxHoursOption = None,
+    path: OnlyOption = None,
     include_unresolved: Annotated[
         bool,
         typer.Option(
@@ -520,6 +526,96 @@ def run(
         raise typer.Exit(code=1)
 
 
+def _attended() -> bool:
+    """Whether somebody is there to answer a question."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _ask_calibration(settings: Settings) -> _start.AskApproval:
+    """Shows the calibration table and asks for the two values, until they can be approved."""
+
+    def ask(table: str) -> tuple[float, int] | None:
+        _say(table)
+        _say(f"Side-by-side clips: {settings.completed_dir / _calibrate.CLIPS_FOLDER}")
+        try:
+            while True:
+                vmaf_target = typer.prompt("VMAF target", type=float, default=settings.vmaf_target)
+                crf_max = typer.prompt(
+                    "Highest CRF a run may use", type=int, default=settings.crf_max
+                )
+                problem = _calibrate.approval_problem(settings, vmaf_target, crf_max)
+                if not problem:
+                    break
+                print_tagged(Level.WARN, problem)
+            approved = typer.confirm("Use these values for every run?")
+        except typer.Abort:  # Ctrl+C at a prompt
+            raise KeyboardInterrupt from None
+        return (vmaf_target, crf_max) if approved else None
+
+    return ask
+
+
+@app.command()
+def start(
+    until: UntilOption = None,
+    max_hours: MaxHoursOption = None,
+    path: OnlyOption = None,
+    config: ConfigOption = None,
+    verbose: VerboseOption = 0,
+    quiet: QuietOption = False,
+    log_file: LogFileOption = None,
+    progress: ProgressOption = ProgressMode.AUTO,
+) -> None:
+    """Do everything: survey, look up subtitles, accept the plan, encode. Carries on where the
+    last start stopped."""
+    settings = _load_outside_library(config)
+    try:
+        deadline = _runner.deadline_from(until, max_hours, datetime.now())
+    except ValueError as exc:
+        _fail(str(exc))
+    log_path = _logging(settings, verbose, quiet, log_file)
+    tools = _tools()
+    with _open_reporter(settings, progress) as reporter, power.keep_awake():
+        try:
+            done = _start.run_start(
+                settings,
+                tools,
+                reporter,
+                deadline=deadline,
+                only=path,
+                current_log=log_path,
+                ask=_ask_calibration(settings) if _attended() else None,
+            )
+        except _start.StartFailed as exc:
+            print_tagged(Level.FAIL, str(exc), stderr=True)
+            raise typer.Exit(code=1) from None
+        except (
+            _survey.SurveyError,
+            _calibrate.CalibrationError,
+            _runner.CalibrationNotApproved,
+            _runner.PlanNotAcknowledged,
+            _runner.RunRefused,
+            AlreadyRunning,
+            StateError,
+            ToolNotFound,
+            sqlite3.Error,
+        ) as exc:
+            _fail(str(exc))
+        except KeyboardInterrupt:
+            print_tagged(
+                Level.WARN, "interrupted; run `start` again to carry on from here", stderr=True
+            )
+            raise typer.Exit(code=EXIT_INTERRUPTED) from None
+    if done.run is None:
+        print_tagged(Level.INFO, f"Stopped: {_start.STOPPED_IN_SURVEY}")
+    else:
+        _print_run_summary(done.run, changed_hint="the next `start` takes them")
+    print_tagged(Level.INFO, done.queue)
+    print_tagged(Level.INFO, f"Log: {log_path}")
+    if done.run is not None and done.run.stop_reason:
+        raise typer.Exit(code=1)
+
+
 LAST_EVENTS = 10
 
 
@@ -538,8 +634,12 @@ def status(config: ConfigOption = None) -> None:
             current = planning.plan_hash(plan)
             calibration = state.calibration()
             events = state.events(LAST_EVENTS)
+            last_run = state.last_run()
+            queue = planning.queue_line(state)
     except StateError as exc:
         _fail(str(exc))
+    _say(f"Last run: {last_run or 'none yet'}")
+    _say(queue)
     _say(f"Files: {sum(counts.values())} (stale history left out)")
     for st, n in counts.items():
         _say(f"  {st.value:<12} {n}")
@@ -724,10 +824,7 @@ def subs_resolve(
     limit: Annotated[
         int | None, typer.Option("--limit", help="Look up at most N files this time.")
     ] = None,
-    until: Annotated[
-        str | None,
-        typer.Option("--until", help="Start no new file after this time of day (HH:MM)."),
-    ] = None,
+    until: UntilOption = None,
     path: Annotated[Path | None, typer.Option("--path", help="Only this file or folder.")] = None,
     config: ConfigOption = None,
     verbose: VerboseOption = 0,

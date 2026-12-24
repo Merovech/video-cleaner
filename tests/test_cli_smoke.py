@@ -7,7 +7,17 @@ from typer.testing import CliRunner
 import video_cleaner
 from video_cleaner.cli import app
 
-COMMANDS = ("doctor", "survey", "plan", "calibrate", "run", "status", "report", "auth")
+COMMANDS = (
+    "doctor",
+    "start",
+    "survey",
+    "plan",
+    "calibrate",
+    "run",
+    "status",
+    "report",
+    "auth",
+)
 # Command groups (a sub-app with commands of its own).
 GROUPS = ("subs",)
 

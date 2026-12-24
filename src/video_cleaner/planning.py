@@ -24,7 +24,9 @@ from dataclasses import astuple, dataclass
 from pathlib import Path
 
 from video_cleaner.atomicio import write_csv_atomic, write_text_atomic
+from video_cleaner.consolefmt import counted
 from video_cleaner.decide import DV5_REPLACE_REASON, Action
+from video_cleaner.logging_setup import printable
 from video_cleaner.manifest import ManifestEntry, check_unchanged
 from video_cleaner.multipart import find_part_groups
 from video_cleaner.paths import record_key
@@ -207,7 +209,7 @@ def build_plan(state: State) -> PlanReport:
     if not rows:
         notes.append("no files recorded: run `survey` first")
     if waiting:
-        notes.append(f"{waiting} {'file' if waiting == 1 else 'files'} waiting on subtitle lookups")
+        notes.append(f"{counted(waiting, 'file')} waiting on subtitle lookups")
     if groups:
         notes.append(
             f"{len(groups)} multi-part group(s) will each be joined into one file: check that "
@@ -288,6 +290,14 @@ def work_queue(state: State) -> list[FileRecord]:
         for rec in state.records(Status.PENDING, Status.RETRY)
         if rec.decision in WORK_DECISIONS and record_key(rec) not in waiting
     )
+
+
+def queue_line(state: State) -> str:
+    """One line on what is left to do and what a run started now would take first."""
+    queue = work_queue(state)
+    if not queue:
+        return "Queue: empty"
+    return f"Queue: {counted(len(queue), 'file')} left; next: {printable(queue[0].path.name)}"
 
 
 # --- accepting a plan ----------------------------------------------------------------------
@@ -378,8 +388,7 @@ def _differences(old: dict[str, _Accepted], new: dict[str, _Accepted]) -> tuple[
         if row.join and (path not in old or old[path].parts != row.parts)
     ]
     if joins:
-        noun = "join" if len(joins) == 1 else "joins"
-        parts.append(f"{len(joins)} new {noun} ({', '.join(joins)})")
+        parts.append(f"{counted(len(joins), 'new join')} ({', '.join(joins)})")
     return tuple(parts)
 
 

@@ -59,6 +59,11 @@ def gib(n: int) -> str:
     return f"{n / 1024**3:.1f} GiB"
 
 
+def counted(n: int, noun: str) -> str:
+    """``"1 file"``, ``"2 files"``."""
+    return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
+
+
 def tag(level: Level) -> str:
     """``"[ OK ]"``, ``"[INFO]"``, ``"[WARN]"``, ``"[FAIL]"`` or ``"[VERB]"`` (uncoloured)."""
     return f"[{_TAGS[level]}]"
