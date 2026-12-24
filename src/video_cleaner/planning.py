@@ -30,7 +30,14 @@ from video_cleaner.logging_setup import printable
 from video_cleaner.manifest import ManifestEntry, check_unchanged
 from video_cleaner.multipart import find_part_groups
 from video_cleaner.paths import record_key
-from video_cleaner.state import IN_PROGRESS, FileRecord, State, Status, SubtitleStatus
+from video_cleaner.state import (
+    IN_PROGRESS,
+    WAITING,
+    FileRecord,
+    State,
+    Status,
+    SubtitleStatus,
+)
 
 PLAN_CSV = "plan.csv"
 PLAN_HASH = "plan.hash"
@@ -85,15 +92,11 @@ _TOTALS_ORDER = tuple(
 # Work not finished yet: what the estimated saving still stands for.
 _OUTSTANDING = frozenset(
     {
-        Status.PENDING,
-        Status.RETRY,
-        Status.QUEUED,
-        Status.COPYING,
-        Status.ENCODING,
-        Status.MUXING,
-        Status.VERIFYING,
+        *WAITING,
+        *IN_PROGRESS,
     }
 )
+_FIRST = {Status.PAUSED: 0, Status.PENDING: 1}  # everything else comes after these
 
 
 class PlanError(Exception):
@@ -276,9 +279,9 @@ def plan_hash(report: PlanReport) -> str:
 
 
 def queue_order(records: Iterable[FileRecord]) -> list[FileRecord]:
-    """The order a run takes *records* in: new work before retries, then the largest expected
-    saving first (equal savings keep the order given)."""
-    return sorted(records, key=lambda r: (r.status is not Status.PENDING, -r.est_saving_bytes))
+    """The order a run takes *records* in: a paused file, then new work, then retries; among
+    those the largest expected saving first (equal savings keep the order given)."""
+    return sorted(records, key=lambda r: (_FIRST.get(r.status, 2), -r.est_saving_bytes))
 
 
 def _split_queue(state: State) -> tuple[list[FileRecord], int]:
@@ -287,9 +290,7 @@ def _split_queue(state: State) -> tuple[list[FileRecord], int]:
     is what a run makes of one an interrupted run left behind."""
     wanted = {record_key(sub) for sub in state.wanted_subtitles()}
     queued = [
-        rec
-        for rec in state.records(Status.PENDING, Status.RETRY, *IN_PROGRESS)
-        if rec.decision in WORK_DECISIONS
+        rec for rec in state.records(*WAITING, *IN_PROGRESS) if rec.decision in WORK_DECISIONS
     ]
     ready = [rec for rec in queued if record_key(rec) not in wanted]
     return queue_order(ready), len(queued) - len(ready)
@@ -306,7 +307,13 @@ def queue_line(state: State) -> str:
     queue, waiting = _split_queue(state)
     line = "Queue: empty"
     if queue:
-        line = f"Queue: {counted(len(queue), 'file')} left; next: {printable(queue[0].path.name)}"
+        name = printable(queue[0].path.name)
+        line = f"Queue: {counted(len(queue), 'file')} left"
+        if queue[0].status is Status.PAUSED:
+            note = printable(queue[0].note, 300)
+            line = f"Paused: {name} ({note}); it is carried on with first. {line}"
+        else:
+            line += f"; next: {name}"
     return f"{line}; {counted(waiting, 'file')} waiting on subtitles" if waiting else line
 
 

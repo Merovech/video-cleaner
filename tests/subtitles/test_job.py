@@ -24,6 +24,7 @@ from video_cleaner.consolefmt import Level
 from video_cleaner.probe import MediaInfo, ProbeError
 from video_cleaner.progress import Reporter
 from video_cleaner.state import FileRecord, State, Status, SubtitleRecord, SubtitleStatus
+from video_cleaner.stopping import StopRequested
 from video_cleaner.subtitles import job as job_module
 from video_cleaner.subtitles.cache import cache_key, speech_cache_path
 from video_cleaner.subtitles.job import (
@@ -803,7 +804,12 @@ def test_an_unexpected_error_in_one_file_does_not_stop_the_job(rig: Rig) -> None
     assert any("RuntimeError" in line for line in lines)
 
 
-def test_ctrl_c_stops_cleanly_and_keeps_what_was_done(rig: Rig) -> None:
+@pytest.mark.parametrize(
+    ("stop", "reason"), [(KeyboardInterrupt, INTERRUPTED), (StopRequested, DEADLINE_REACHED)]
+)
+def test_a_stop_ends_cleanly_and_keeps_what_was_done(
+    rig: Rig, stop: type[BaseException], reason: str
+) -> None:
     assert rig.client is not None
     rig.add("a.mkv", est=3)
     rig.add("b.mkv", est=2)
@@ -816,12 +822,12 @@ def test_ctrl_c_stops_cleanly_and_keeps_what_was_done(rig: Rig) -> None:
 
     def interrupted(rec: FileRecord, sub: SubtitleRecord) -> SubtitleRecord:
         client.quota = QuotaInfo(7, MIDNIGHT)  # the download went through, then Ctrl+C
-        raise KeyboardInterrupt
+        raise stop
 
     rig.resolver.script["a.mkv"] = first
     rig.resolver.script["b.mkv"] = interrupted
     summary = rig.run()
-    assert summary.stopped_reason == INTERRUPTED
+    assert summary.stopped_reason == reason
     assert summary.resolved_found == 1
     assert rig.sub(rig.library / "a.mkv").status is SubtitleStatus.FOUND
     assert rig.sub(rig.library / "b.mkv").status is SubtitleStatus.WANTED

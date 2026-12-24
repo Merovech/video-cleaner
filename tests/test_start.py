@@ -17,7 +17,16 @@ import pytest
 from typer.testing import CliRunner
 
 from test_runner import Fakes, _cli_config, _info, _source
-from video_cleaner import attended, calibrate, credentials, planning, power, runner, survey
+from video_cleaner import (
+    attended,
+    calibrate,
+    credentials,
+    planning,
+    power,
+    runner,
+    stopping,
+    survey,
+)
 from video_cleaner import cli as cli_module
 from video_cleaner.config import Settings, load_settings
 from video_cleaner.instancelock import (
@@ -315,11 +324,11 @@ def test_a_stop_time_during_the_survey_ends_cleanly(
     assert result.exit_code == 0, result.output
     assert rig.steps == ["survey"]
     assert rig.probed == []
-    assert "stop time reached during the survey" in _flat(result)
+    assert "stop time reached before anything was encoded" in _flat(result)
     with rig.state() as state:
         assert state.plan_acknowledged() is None
         last = state.last_run()
-    assert last is not None and "stop time reached during the survey" in last
+    assert last is not None and "stop time reached before anything was encoded" in last
 
 
 def test_the_stop_time_reaches_the_lookup_and_the_run(
@@ -343,8 +352,27 @@ def test_the_stop_time_reaches_the_lookup_and_the_run(
     assert seen == [at]
     assert rig.status(film) is Status.PENDING
     text = _flat(result)
-    assert "deadline reached" in text
+    assert "Stopped at " in text
     assert "Queue: 1 file left" in text and "next: a.avi" in text
+
+
+def test_a_stopped_film_is_named_and_the_next_start_carries_on_with_it(rig: Rig) -> None:
+    film = rig.film()
+    rig.film("b.avi")
+    rig.fakes.pieces = True
+    rig.fakes.fail["encode_pieces"] = lambda _p: stopping.StopRequested()
+    result = rig.start()
+    assert result.exit_code == 0, result.output
+    text = _flat(result)
+    assert "Stopped at " in text and "Paused: a.avi (" in text
+    assert "Queue: 2 files left" in text
+    shown = CliRunner().invoke(cli_module.app, ["status", "--config", str(rig.config)])
+    assert "Paused: a.avi (" in _flat(shown)
+    rig.fakes.fail.clear()
+    again = rig.start()
+    assert again.exit_code == 0, again.output
+    assert "Resuming: a.avi (" in _flat(again)
+    assert rig.status(film) is Status.COMPLETED
 
 
 def test_a_bad_stop_time_exits_2_before_anything(rig: Rig) -> None:
@@ -660,3 +688,17 @@ def test_status_opens_with_the_last_run_and_the_queue(rig: Rig) -> None:
     stamps = [f"{t:%Y-%m-%d %H:%M}" for t in (now, now - timedelta(minutes=1))]
     assert first.startswith(tuple(f"Last run: {s}, queue finished; completed 1" for s in stamps))
     assert second.startswith("Queue: 1 file left") and second.endswith("next: Next Film.avi")
+
+
+def test_the_stop_time_ends_the_calibration_too(
+    new_install: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def encoding(*_args: Any, **_kwargs: Any) -> Any:
+        raise stopping.StopRequested
+
+    new_install.at_a_terminal("")
+    monkeypatch.setattr(calibrate, "run_calibration", encoding)
+    result = new_install.start("--until", "07:00")
+    assert result.exit_code == 0, result.output
+    assert "stop time reached before anything was encoded" in _flat(result)
+    assert "run" not in new_install.steps

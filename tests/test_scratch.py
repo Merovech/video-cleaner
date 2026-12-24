@@ -753,3 +753,23 @@ def test_waiting_for_a_prefetch_ends_at_the_stop_time(tmp_path: Path) -> None:
         go_on.set()
         prefetcher.cancel()
     assert list((tmp_path / "scratch").iterdir()) == []
+
+
+def test_a_reservation_covers_what_is_there_already(tmp_path: Path) -> None:
+    manager = ScratchManager(tmp_path, 1000)
+    folder = tmp_path / "pieces"
+    folder.mkdir()
+    (folder / "a.mkv").write_bytes(b"x" * 300)
+    assert manager.reserve(1000, folder)
+
+
+def test_a_kept_folder_counts_with_what_is_in_it(tmp_path: Path) -> None:
+    manager = ScratchManager(tmp_path, 1000)
+    folder = tmp_path / "pieces"
+    assert manager.reserve(1000, folder)
+    folder.mkdir()
+    (folder / "a.mkv").write_bytes(b"x" * 300)
+    manager.keep(folder)
+    assert (folder / "a.mkv").is_file()
+    assert not manager.reserve(701, tmp_path / "out.mkv")
+    assert manager.reserve(700, tmp_path / "out.mkv")

@@ -22,7 +22,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -183,13 +183,13 @@ def _written(folder: Path, run: Run) -> list[Path]:
 
 
 def saved_share(folder: Path) -> float | None:
-    """How much of the film is in finished pieces, 0 to 1; None without a usable checkpoint.
+    """How much of the encode is done, 0 to 1; None without a usable checkpoint.
 
     Reads no piece, so it is quick, and an estimate."""
     saved, _ = _read(folder)
     if saved is None:
         return None
-    if saved.encoded:
+    if saved.encoded or saved.given_up:
         return 1.0
     if not saved.runs or saved.duration_s <= 0:
         return 0.0
@@ -201,6 +201,12 @@ def saved_share(folder: Path) -> float | None:
 # --- the frames of the source --------------------------------------------------------------
 
 
+def _just_before(times: Sequence[float], index: int) -> float:
+    """Halfway between that frame and the one before it, so that no rounding of either time can
+    move a frame to the other side."""
+    return (times[index - 1] + times[index]) / 2
+
+
 @dataclass(frozen=True)
 class Frames:
     """The time of every video frame of a file, in the order they are shown."""
@@ -209,11 +215,8 @@ class Frames:
     start_s: float  # when the file starts; ffmpeg takes it off every time
 
     def seek_s(self, first: int) -> float:
-        """Where ffmpeg has to start for *first* to be the first frame it gives out: halfway
-        between that frame and the one before, so that no rounding can add or lose one."""
-        if first == 0:
-            return 0.0
-        return (self.times[first - 1] + self.times[first]) / 2 - self.start_s
+        """Where ffmpeg has to start for *first* to be the first frame it gives out."""
+        return _just_before(self.times, first) - self.start_s if first else 0.0
 
 
 @dataclass(frozen=True)
@@ -277,7 +280,7 @@ def timeline(tools: Tools, info: MediaInfo, placed: MediaInfo, reporter: Reporte
 class Encoded:
     video: NewVideo
     times: tuple[float, ...]  # the time of every frame in the output
-    # The first frame of every later run, counted from the start of the output's source.
+    # Where every later run starts, counted from the start of the output's source.
     resumed_at_s: tuple[float, ...]
 
 
@@ -443,7 +446,9 @@ def encode_pieces(
     return Encoded(
         video=NewVideo(tuple(files), times),
         times=placed,
-        resumed_at_s=tuple(line.placed[r.first] - line.source.start_s for r in saved.runs[1:]),
+        resumed_at_s=tuple(
+            _just_before(line.placed, run.first) - line.source.start_s for run in saved.runs[1:]
+        ),
     )
 
 

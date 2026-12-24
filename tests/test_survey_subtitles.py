@@ -6,8 +6,9 @@ from __future__ import annotations
 import dataclasses
 import logging
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -22,6 +23,7 @@ from test_survey import (
     _settings,
     _touch,
 )
+from video_cleaner import stopping
 from video_cleaner import survey as survey_module
 from video_cleaner.config import Settings
 from video_cleaner.decide import Action
@@ -32,6 +34,7 @@ from video_cleaner.subtitles.embedded import CueDensity
 from video_cleaner.survey import CSV_COLUMNS, SurveyResult, run_survey
 from video_cleaner.tools import ToolNotFound, Tools
 
+LONG_AGO = datetime(2026, 1, 1)
 HDR_REASON = "HDR (transfer smpte2084)"
 FOUND_REASONS = (HDR_REASON, "video left as is", "new subtitles to mux in")
 
@@ -1025,7 +1028,7 @@ def test_a_stop_before_probing_changes_nothing_and_flags_nothing(tmp_path: Path)
         return _with(p, _sub(2))
 
     with State.open(settings.state_db) as state:
-        with pytest.raises(survey_module.SurveyStopped):
+        with stopping.stop_at(LONG_AGO), pytest.raises(stopping.StopRequested):
             run_survey(
                 settings,
                 FAKE_TOOLS,
@@ -1034,7 +1037,6 @@ def test_a_stop_before_probing_changes_nothing_and_flags_nothing(tmp_path: Path)
                 probe_fn=_fake_probe({"Film.mkv": rule}),
                 hash_fn=lambda _p: None,
                 density_fn=FakeDensity(),
-                stop=lambda: True,
             )
         assert probed == []
         assert state.records() == []
@@ -1050,7 +1052,17 @@ def test_a_stop_before_a_track_is_measured_measures_nothing(tmp_path: Path) -> N
         return _with(p, _sub(3, forced=True))
 
     density = FakeDensity({3: 400.0})
-    with State.open(settings.state_db) as state, pytest.raises(survey_module.SurveyStopped):
+
+    def measure(*args: Any, **kwargs: Any) -> CueDensity:
+        stopping.check()  # as the real one does, in `run_tool`
+        return density(*args, **kwargs)
+
+    now = lambda: LONG_AGO + timedelta(hours=2 if probed else 0)  # noqa: E731
+    with (
+        State.open(settings.state_db) as state,
+        stopping.stop_at(LONG_AGO + timedelta(hours=1), now),
+        pytest.raises(stopping.StopRequested),
+    ):
         run_survey(
             settings,
             FAKE_TOOLS,
@@ -1058,8 +1070,7 @@ def test_a_stop_before_a_track_is_measured_measures_nothing(tmp_path: Path) -> N
             RecordingReporter(),
             probe_fn=_fake_probe({"Signs Only.mkv": rule}),
             hash_fn=lambda _p: None,
-            density_fn=density,
-            stop=lambda: bool(probed),  # the time comes once the film has been probed
+            density_fn=measure,
         )
     assert probed == [film]
     assert density.calls == []

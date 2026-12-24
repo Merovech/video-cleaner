@@ -241,9 +241,11 @@ class ScratchManager:
         """Bytes of all files currently under the scratch root."""
         return sum(size for _, size in self._files())
 
-    def _committed(self) -> int:
-        covered = set(self._bound) | {key + _PART_SUFFIX for key in self._bound}
-        folders = tuple(key + os.sep for key in self._bound)
+    def _committed(self, new: str | None) -> int:
+        """What is promised or on disk, without what is at *new* (about to be reserved)."""
+        keys = [*self._bound, *([] if new is None else [new])]
+        covered = {*keys, *(key + _PART_SUFFIX for key in keys)}
+        folders = tuple(key + os.sep for key in keys)
         untracked = sum(
             size
             for key, size in self._files()
@@ -259,13 +261,19 @@ class ScratchManager:
             key = _key(path) if path is not None else None
             if key is not None and key in self._bound:
                 raise ValueError(f"{path} is already reserved")
-            if self._committed() + size > self.cap_bytes:
+            if self._committed(key) + size > self.cap_bytes:
                 return False
             if key is None:
                 self._unbound += size
             else:
                 self._bound[key] = size
             return True
+
+    def keep(self, path: Path) -> None:
+        """Free the reservation of *path* and leave it where it is, for a later run. From now
+        on it counts with its size on disk."""
+        with self._lock:
+            self._bound.pop(_key(path), None)
 
     def release(self, path: Path) -> None:
         """Delete *path*, a file (and its ``.part``) or a folder, and free its reservation.

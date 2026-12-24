@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
-from video_cleaner import calibrate, planning, runner, survey
+from video_cleaner import calibrate, planning, runner, stopping, survey
 from video_cleaner.config import Settings
 from video_cleaner.consolefmt import Level, counted, gib
 from video_cleaner.instancelock import instance_lock, lock_path_for, subs_lock_path_for
@@ -38,7 +38,7 @@ _log = logging.getLogger(__name__)
 
 #: Films encoded at every calibration CRF on a new install: the smallest, median and largest.
 CALIBRATION_SAMPLES = 3
-STOPPED_IN_SURVEY = "stop time reached during the survey; nothing was encoded"
+STOPPED_EARLY = "stop time reached before anything was encoded"
 
 #: How long to wait for a sign of somebody at the terminal: at the start, and after the samples
 #: were encoded (which takes long enough to walk away).
@@ -69,7 +69,7 @@ class StartFailed(Exception):
 
 @dataclass(frozen=True)
 class StartResult:
-    run: runner.RunSummary | None  # None: the stop time came during the survey
+    run: runner.RunSummary | None  # None: the stop time came before the run
     queue: str  # what is left (`planning.queue_line`)
 
 
@@ -98,22 +98,23 @@ def run_start(
         instance_lock(lock_path_for(settings.state_db)),
         State.open(settings.state_db) as state,
     ):
-        with (
-            runner.recorded_end(state, "interrupted before anything was encoded"),
-            instance_lock(subs_lock_path_for(settings.state_db)),
-        ):
-            _check_folders(settings)
-            _require_calibration_or_person(settings, state, person)
-            if _calibration_table(settings, state) is not None:
-                _calibrate(settings, tools, state, reporter, person)  # only a question is left
-            try:
-                _survey(settings, tools, state, reporter, deadline)
-            except survey.SurveyStopped:
-                state.record_last_run(STOPPED_IN_SURVEY)
-                return StartResult(None, planning.queue_line(state))
-            _calibrate(settings, tools, state, reporter, person)
-            _look_up(settings, tools, state, reporter, deadline, only)
-            _accept_plan(settings, state, reporter)
+        try:
+            with (
+                stopping.stop_at(deadline),
+                runner.recorded_end(state, "interrupted before anything was encoded"),
+                instance_lock(subs_lock_path_for(settings.state_db)),
+            ):
+                _check_folders(settings)
+                _require_calibration_or_person(settings, state, person)
+                if _calibration_table(settings, state) is not None:
+                    _calibrate(settings, tools, state, reporter, person)  # only a question is left
+                _survey(settings, tools, state, reporter)
+                _calibrate(settings, tools, state, reporter, person)
+                _look_up(settings, tools, state, reporter, deadline, only)
+                _accept_plan(settings, state, reporter)
+        except stopping.StopRequested:
+            state.record_last_run(STOPPED_EARLY)
+            return StartResult(None, planning.queue_line(state))
         summary = runner.run_queue(
             settings,
             tools,
@@ -140,16 +141,8 @@ def _check_folders(settings: Settings) -> None:
         raise StartFailed(problem)
 
 
-def _survey(
-    settings: Settings, tools: Tools, state: State, reporter: Reporter, deadline: datetime | None
-) -> None:
-    result = survey.run_survey(
-        settings,
-        tools,
-        state,
-        reporter,
-        stop=lambda: deadline is not None and datetime.now() >= deadline,
-    )
+def _survey(settings: Settings, tools: Tools, state: State, reporter: Reporter) -> None:
+    result = survey.run_survey(settings, tools, state, reporter)
     files = sum(result.counts.values())
     if not files:
         raise StartFailed(f"no video files in {settings.library_root}")

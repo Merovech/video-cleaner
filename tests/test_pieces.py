@@ -273,8 +273,12 @@ def test_a_film_stopped_twice_has_every_frame_at_its_own_time(
     film.stop_after(1, monkeypatch)
     encoded = film.encode()
 
-    assert len(encoded.resumed_at_s) == 2
     want = read_frame_times(tools, film.placed.path, film.rep, label="source")
+    assert len(encoded.resumed_at_s) == 2
+    counted = [when - film.placed.start_s for when in want]
+    for at in encoded.resumed_at_s:  # halfway between two frames, so that no rounding matters
+        gaps = sorted(abs(at - when) for when in counted)[:2]
+        assert gaps[0] == pytest.approx(gaps[1], abs=0.0011) and gaps[0] > 0.01
     got = film.join(encoded)
     assert len(got) == len(want) == len(encoded.times)
     assert max(abs(a - b) for a, b in zip(got, want, strict=True)) < 0.0011

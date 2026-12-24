@@ -433,6 +433,7 @@ def test_status_values_are_lowercase_names() -> None:
         "LEFT_ALONE",
         "FLAGGED",
         "RETRY",
+        "PAUSED",
         "STALE",
     ]
 
@@ -725,8 +726,8 @@ def test_fresh_database_has_the_subtitle_table_at_the_current_version(tmp_path: 
     State.open(db).close()
     raw = sqlite3.connect(db)
     try:
-        assert SCHEMA_VERSION == 5
-        assert raw.execute("SELECT version FROM schema_version").fetchall() == [(5,)]
+        assert SCHEMA_VERSION == 6  # a version that does not know PAUSED must not open it
+        assert raw.execute("SELECT version FROM schema_version").fetchall() == [(6,)]
         assert raw.execute("SELECT COUNT(*) FROM subtitles").fetchone() == (0,)
     finally:
         raw.close()
