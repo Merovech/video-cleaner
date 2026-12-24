@@ -41,7 +41,7 @@ from video_cleaner.encode import CrfSearchResult, EncodeError
 from video_cleaner.instancelock import AlreadyRunning, instance_lock, lock_path_for
 from video_cleaner.logging_setup import LOGGER_NAME
 from video_cleaner.manifest import ManifestEntry, ManifestError, read_manifest, write_manifest
-from video_cleaner.mux import SubtitleInput
+from video_cleaner.mux import NewVideo, SubtitleInput
 from video_cleaner.planning import build_plan, plan_hash
 from video_cleaner.probe import AudioStream, MediaInfo, ProbeError, SubtitleStream, VideoStream
 from video_cleaner.progress import Progress, Reporter
@@ -328,7 +328,7 @@ class Fakes:
         self,
         tools: Tools,
         sources: Sequence[Path],
-        new_video: Path | None,
+        new_video: NewVideo | None,
         output: Path,
         reporter: Reporter,
         subtitle: SubtitleInput | None = None,
@@ -673,7 +673,7 @@ def test_multi_part_encode_order_of_operations(settings: Settings, state: State)
     assert fakes.calls[names.index("search_crf")][1] == combined
     mux = fakes.calls[names.index("mux")]
     assert mux[1] == [combined]
-    assert mux[2] == fakes.calls[names.index("encode_full")][3]
+    assert mux[2] == NewVideo((fakes.calls[names.index("encode_full")][3],))
     verify = fakes.calls[names.index("verify")][3]
     assert verify["original_duration_s"] == pytest.approx(200.0)
     assert verify["original_size"] == 5000
@@ -1434,9 +1434,8 @@ def test_default_mux_swaps_video_and_accepts_warnings(
 ) -> None:
     seen = _fake_run_tool(monkeypatch, returncode=1)  # mkvmerge: 1 = warnings only
     out = tmp_path / "out.mkv"
-    runner_module.mux(
-        TOOLS, [tmp_path / "src.mkv"], tmp_path / "video.mkv", out, RecordingReporter()
-    )
+    video = NewVideo((tmp_path / "video.mkv",))
+    runner_module.mux(TOOLS, [tmp_path / "src.mkv"], video, out, RecordingReporter())
     ((cmd, kwargs),) = seen
     assert cmd[:4] == ["mkvmerge", "--gui-mode", "-o", str(out)]
     assert "--no-video" in cmd
@@ -3376,7 +3375,7 @@ def test_real_guard_window_scores_of_a_real_mux(tmp_path: Path) -> None:
     video = tmp_path / "video.mkv"
     encode_module.encode_full(info, tools, settings, 24, video, reporter)
     output = tmp_path / "out.mkv"
-    runner_module.mux(tools, [clip], video, output, reporter)
+    runner_module.mux(tools, [clip], NewVideo((video,)), output, reporter)
     scores = runner_module.guard_window_scores(
         tools, info, output, settings, tmp_path / "work", reporter
     )

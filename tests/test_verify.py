@@ -13,13 +13,13 @@ from typing import Any
 
 import pytest
 
-from media import make_clip
+from media import make_clip, run_command
 from video_cleaner import runner as runner_module
 from video_cleaner import verify as verify_module
 from video_cleaner.config import Settings
 from video_cleaner.consolefmt import Level
 from video_cleaner.encode import encode_full
-from video_cleaner.mux import SubtitleInput
+from video_cleaner.mux import NewVideo, SubtitleInput
 from video_cleaner.probe import (
     AudioStream,
     MediaInfo,
@@ -423,6 +423,10 @@ def test_decode_errors_runs_ffmpeg_null_decode(monkeypatch: pytest.MonkeyPatch) 
         "0:a?",
         "-sn",
         "-dn",
+        "-fps_mode",
+        "passthrough",
+        "-enc_time_base:v",
+        "demux",
         "-f",
         "null",
         "-",
@@ -501,7 +505,7 @@ def test_real_encode_probes_as_10_bit_hevc_and_verifies(tmp_path: Path) -> None:
     video = tmp_path / "video.mkv"
     encode_full(info, tools, settings, 24, video, REPORTER)
     output = tmp_path / "out.mkv"
-    runner_module.mux(tools, [clip], video, output, REPORTER)
+    runner_module.mux(tools, [clip], NewVideo((video,)), output, REPORTER)
     out = probe(output, tools, REPORTER)
     assert out.video is not None
     assert out.video.codec == "hevc"
@@ -543,3 +547,19 @@ def test_real_mux_with_a_subtitle_adds_one_english_track_that_verifies(
     assert verdict.ok, verdict.reason
     # without being told about the new track, verify rejects the output
     assert not verify_output(tools, info, out, REPORTER, encoded=False, min_saving=0.1).ok
+
+
+@pytest.mark.integration
+def test_real_decode_check_accepts_uneven_frame_times(tmp_path: Path) -> None:
+    """Frames that are not a whole number of frame durations apart are not a decode error."""
+    tools = locate_tools()
+    clip = make_clip(tools, tmp_path / "even.mkv", duration_s=4.0, rate="24000/1001")
+    uneven = tmp_path / "uneven.mkv"
+    run_command(
+        [
+            str(tools.ffmpeg), "-nostdin", "-v", "error", "-i", str(clip),
+            "-vf", "select='mod(n,17)',setpts='PTS+mod(N,3)*0.012/TB'", "-fps_mode", "passthrough",
+            "-enc_time_base", "demux", "-c:v", "libx264", "-preset", "ultrafast", str(uneven),
+        ]
+    )  # fmt: skip
+    assert decode_errors(tools, uneven, REPORTER) == ""

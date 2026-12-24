@@ -46,6 +46,8 @@ def decode_errors(tools: Tools, output: Path, reporter: Reporter) -> str:
     Only what has to play to the end is decoded: real video streams (``0:V``, not cover art)
     and any audio. Subtitles, data and attachments are left out (``-sn -dn``): the null muxer
     has no subtitle codec, so mapping them would fail every file that has subtitles or fonts.
+    The frames keep the times they have in the file: rounded to the frame rate, two frames that
+    are close together would get the same time, which ffmpeg reports as an error.
     """
     cmd = [
         str(tools.ffmpeg),
@@ -60,6 +62,10 @@ def decode_errors(tools: Tools, output: Path, reporter: Reporter) -> str:
         "0:a?",
         "-sn",
         "-dn",
+        "-fps_mode",
+        "passthrough",
+        "-enc_time_base:v",
+        "demux",
         "-f",
         "null",
         "-",

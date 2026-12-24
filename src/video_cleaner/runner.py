@@ -66,7 +66,7 @@ from video_cleaner.manifest import (
     write_manifest,
 )
 from video_cleaner.multipart import find_part_groups
-from video_cleaner.mux import SubtitleInput, build_mux_cmd
+from video_cleaner.mux import NewVideo, SubtitleInput, build_mux_cmd
 from video_cleaner.paths import (
     OutputInLibrary,
     is_under,
@@ -176,7 +176,13 @@ class _ManifestTrouble(Exception):
 # --- pipeline ------------------------------------------------------------------------------
 
 
-def _run_mkvmerge(tools: Tools, cmd: Sequence[str], output: Path, reporter: Reporter) -> None:
+def _run_mkvmerge(
+    tools: Tools,
+    cmd: Sequence[str],
+    output: Path,
+    reporter: Reporter,
+    cwd: Path | None = None,
+) -> None:
     log = output.with_name(output.name + ".stderr.log")
     result = run_tool(
         cmd,
@@ -184,6 +190,7 @@ def _run_mkvmerge(tools: Tools, cmd: Sequence[str], output: Path, reporter: Repo
         reporter=reporter,
         parser=mkvmerge_parser,
         stderr_log=log,
+        cwd=cwd,
         check=False,
     )
     if result.returncode >= MKVMERGE_ERROR_EXIT:
@@ -201,14 +208,15 @@ def append_parts(tools: Tools, parts: Sequence[Path], output: Path, reporter: Re
 def mux(
     tools: Tools,
     sources: Sequence[Path],
-    new_video: Path | None,
+    new_video: NewVideo | None,
     output: Path,
     reporter: Reporter,
     subtitle: SubtitleInput | None = None,
 ) -> None:
     """mkvmerge *sources* (with *new_video* swapped in and *subtitle* added, when given)."""
     cmd = build_mux_cmd(tools, output, sources, new_video, subtitle)
-    _run_mkvmerge(tools, cmd, output, reporter)
+    cwd = None if new_video is None else new_video.folder
+    _run_mkvmerge(tools, cmd, output, reporter, cwd)
 
 
 # The post-encode guard scores this many windows of this length.
@@ -269,7 +277,7 @@ class Pipeline:
     )
     append_parts: Callable[[Tools, Sequence[Path], Path, Reporter], None] = append_parts
     mux: Callable[
-        [Tools, Sequence[Path], Path | None, Path, Reporter, SubtitleInput | None], None
+        [Tools, Sequence[Path], NewVideo | None, Path, Reporter, SubtitleInput | None], None
     ] = mux
     window_scores: Callable[[Tools, MediaInfo, Path, Settings, Path, Reporter], Sequence[float]] = (
         guard_window_scores
@@ -1214,7 +1222,7 @@ class _Runner:
         self._set(rec, Status.MUXING)
         output = work.workdir / target.name
         self._reserve(estimate, output, work)
-        pipe.mux(tools, [source], encoded, output, rep, subtitle)
+        pipe.mux(tools, [source], NewVideo((encoded,)), output, rep, subtitle)
         self._set(rec, Status.VERIFYING)
         scores = pipe.window_scores(tools, info, output, s, work.workdir, rep)
         guard = quality.evaluate_guard(scores, s.guard_mean_floor, s.guard_worst_floor)

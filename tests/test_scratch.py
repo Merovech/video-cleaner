@@ -8,12 +8,13 @@ import os
 import re
 import threading
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import IO, Any
 
 import pytest
 
-from video_cleaner import scratch
+from video_cleaner import scratch, stopping
 from video_cleaner.consolefmt import Level
 from video_cleaner.progress import Progress
 from video_cleaner.scratch import (
@@ -703,3 +704,52 @@ def test_prepare_tool_scratch_refuses_a_foreign_non_empty_folder(tmp_path: Path)
         scratch.prepare_tool_scratch(tmp_path)
     assert not scratch.is_tool_scratch(folder)
     assert (folder / "x.txt").exists()
+
+
+# --- folders, and waiting while the stop time comes -------------------------------------------
+
+
+def test_what_is_in_a_reserved_folder_is_not_counted_twice(tmp_path: Path) -> None:
+    manager = ScratchManager(tmp_path, 1000)
+    folder = tmp_path / "work" / "pieces"
+    assert manager.reserve(600, folder)
+    folder.mkdir(parents=True)
+    (folder / "a.mkv").write_bytes(b"x" * 300)
+    (folder / "b.mkv").write_bytes(b"x" * 200)
+    assert manager.reserve(400, tmp_path / "out.mkv")
+    assert not manager.reserve(1, tmp_path / "more.mkv")
+
+
+def test_releasing_a_folder_removes_it_with_what_is_in_it(tmp_path: Path) -> None:
+    manager = ScratchManager(tmp_path, 1000)
+    folder = tmp_path / "pieces"
+    assert manager.reserve(1000, folder)
+    folder.mkdir()
+    (folder / "a.mkv").write_bytes(b"x" * 300)
+    manager.release(folder)
+    assert not folder.exists()
+    assert manager.reserve(1000, folder)
+
+
+def test_waiting_for_a_prefetch_ends_at_the_stop_time(tmp_path: Path) -> None:
+    """The copy itself hangs, as on a dead network share."""
+    src = tmp_path / "film.mkv"
+    src.write_bytes(b"x" * 100)
+    go_on = threading.Event()
+
+    class Stuck(FakeReporter):
+        def update(self, p: Progress) -> None:
+            go_on.wait(30)
+
+    prefetcher = Prefetcher(ScratchManager(tmp_path / "scratch", 1000), Stuck())
+    prefetcher.start(src)
+    try:
+        with (
+            stopping.stop_at(datetime.now() + timedelta(seconds=0.5)),
+            pytest.raises(stopping.StopRequested),
+        ):
+            prefetcher.result()
+    finally:
+        go_on.set()
+        prefetcher.cancel()
+    assert list((tmp_path / "scratch").iterdir()) == []

@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from video_cleaner.cmdline import flatten
+from video_cleaner.cmdline import Option, flatten
 from video_cleaner.tools import Tools
 
 MAX_TITLE_CHARS = 200
@@ -47,6 +47,42 @@ class SubtitleInput:
             raise ValueError("subtitle title must contain a visible character")
 
 
+@dataclass(frozen=True)
+class NewVideo:
+    """The encoded video track: one file, or the pieces of one in order, all in one folder.
+
+    *timestamps* is an mkvmerge timestamp file (``timestamp format v2``) with the time of every
+    frame; without it the frames keep the times they have in the files, moved by *delay_ms*.
+    """
+
+    files: tuple[Path, ...]
+    timestamps: Path | None = None
+    delay_ms: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.files:
+            raise ValueError("a new video needs at least one file")
+        if len({p.parent for p in (*self.files, *filter(None, (self.timestamps,)))}) > 1:
+            raise ValueError("the files of a new video must be in one folder")
+
+    @property
+    def folder(self) -> Path | None:
+        """Where mkvmerge has to be started: a film has more pieces than fit on a Windows
+        command line with their full paths, so with *timestamps* they are given by name."""
+        return self.files[0].parent if self.timestamps is not None else None
+
+    def options(self) -> tuple[Option, ...]:
+        """The options that apply to the first file, then the files."""
+        named = [str(p) if self.folder is None else p.name for p in self.files]
+        first, *rest = named
+        options: list[Option] = []
+        if self.timestamps is not None:
+            options.append(("--timestamps", f"0:{self.timestamps.name}"))
+        if self.delay_ms:
+            options.append(("--sync", f"0:{self.delay_ms}"))
+        return (*options, (first,), *((f"+{name}",) for name in rest))
+
+
 def _subtitle_args(subtitle: SubtitleInput) -> tuple[str, ...]:
     """The options for the subtitle file, then the file: every other track stays untouched.
 
@@ -71,7 +107,7 @@ def build_mux_cmd(
     tools: Tools,
     output: Path,
     sources: Sequence[Path],
-    new_video: Path | None,
+    new_video: NewVideo | None,
     subtitle: SubtitleInput | None = None,
 ) -> list[str]:
     """mkvmerge argument list (no shell). ``--gui-mode`` makes progress print ``#GUI#progress N%``.
@@ -82,7 +118,8 @@ def build_mux_cmd(
     with ``--no-video``, so every audio and subtitle track, the chapters, the global tags and
     all attachments (cover art included) come from the
     source by mkvmerge's defaults, with exactly one chapter edition. Several sources together
-    with *new_video* are refused rather than guessed at.
+    with *new_video* are refused rather than guessed at. The command has to be run in
+    ``new_video.folder`` when that is not None.
 
     Precondition: when *new_video* is given the source must have exactly one real video
     stream, because ``--no-video`` drops every video track of the source; enforced by
@@ -110,7 +147,7 @@ def build_mux_cmd(
                 ("--no-global-tags",),  # nor its global tags
                 ("--no-track-tags",),  # nor the encoder's statistics tags
                 ("--no-attachments",),  # nor attachments
-                (str(new_video),),  # the new video track
+                *new_video.options(),  # the new video track
                 # The original contributes everything but its video:
                 ("--no-video",),
                 (str(sources[0]),),

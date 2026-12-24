@@ -65,7 +65,7 @@ def vmaf_tools() -> Tools:
     return tools
 
 
-def _run(cmd: list[str]) -> None:
+def run_command(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)  # noqa: S603 - fixed argument list
 
 
@@ -100,7 +100,7 @@ def make_clip(
             encoding="utf-8",
         )
         base = work / "base.mkv" if rich else path
-        _run(
+        run_command(
             [
                 str(tools.ffmpeg), "-nostdin", "-v", "error", "-y",
                 "-f", "lavfi", "-i", f"testsrc2=s={size}:r={rate}:d={duration_s}",
@@ -114,7 +114,7 @@ def make_clip(
         )  # fmt: skip
         if rich:
             cover = work / "cover.jpg"
-            _run(
+            run_command(
                 [
                     str(tools.ffmpeg), "-nostdin", "-v", "error", "-y",
                     "-f", "lavfi", "-i", "color=c=red:s=64x64:d=1",
@@ -125,7 +125,7 @@ def make_clip(
             subs.write_text(SRT, encoding="utf-8")
             font = work / "font.ttf"
             font.write_bytes(FONT_BYTES)
-            _run(
+            run_command(
                 [
                     str(tools.mkvmerge), "-q", "-o", str(path), str(base),
                     "--language", "0:eng", str(subs),

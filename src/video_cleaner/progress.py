@@ -72,8 +72,10 @@ def _out_time_seconds(fields: dict[str, str]) -> float | None:
     return None
 
 
-def _progress_from_fields(fields: dict[str, str], duration_s: float) -> Progress:
+def _progress_from_fields(fields: dict[str, str], duration_s: float, start_s: float) -> Progress:
     out_s = _out_time_seconds(fields)
+    if out_s is not None:
+        out_s += start_s
     speed = _parse_speed(fields.get("speed"))
     percent: float | None = None
     eta: float | None = None
@@ -91,8 +93,13 @@ def _progress_from_fields(fields: dict[str, str], duration_s: float) -> Progress
     )
 
 
-def parse_ffmpeg_progress(lines: Iterable[str], duration_s: float) -> Iterator[Progress]:
-    """Yield one `Progress` per ``progress=`` terminator of ``-progress pipe:1`` output."""
+def parse_ffmpeg_progress(
+    lines: Iterable[str], duration_s: float, start_s: float = 0.0
+) -> Iterator[Progress]:
+    """Yield one `Progress` per ``progress=`` terminator of ``-progress pipe:1`` output.
+
+    *start_s* is how much of *duration_s* was done before this command (a resumed encode).
+    """
     fields: dict[str, str] = {}
     for raw in lines:
         key, sep, value = raw.strip().partition("=")
@@ -100,7 +107,7 @@ def parse_ffmpeg_progress(lines: Iterable[str], duration_s: float) -> Iterator[P
             continue
         fields[key] = value
         if key == "progress":
-            yield _progress_from_fields(fields, duration_s)
+            yield _progress_from_fields(fields, duration_s, start_s)
             fields = {}
 
 
