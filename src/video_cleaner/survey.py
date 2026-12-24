@@ -22,7 +22,7 @@ import tempfile
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import ParamSpec, Protocol, TypeVar
 
@@ -36,6 +36,7 @@ from video_cleaner.probe import MediaInfo, ProbeError, SubtitleStream, probe
 from video_cleaner.progress import Progress, Reporter
 from video_cleaner.state import State, SubtitleRecord, SubtitleStatus, UnrepresentablePath
 from video_cleaner.subtitles.embedded import (
+    CueDensity,
     EmbeddedVerdict,
     classify_embedded,
     density_candidates,
@@ -106,10 +107,13 @@ class DensityFn(Protocol):
         *,
         max_bytes: int,
         min_cues: int,
-    ) -> float: ...
+    ) -> CueDensity: ...
 
 
 DEFAULT_DENSITY_FN: DensityFn = measure_cue_density
+#: How long a doubtful density (a read error, a timeout) is used before the track is read again:
+#: long enough that a track which always fails does not cost ten minutes every night.
+DOUBTFUL_DENSITY_FOR = timedelta(days=7)
 
 
 class SurveyStopped(Exception):
@@ -287,7 +291,7 @@ def _measure_densities(
     """Cues per hour of the forced English text tracks of *info*; nothing else is measured.
 
     A density measured by an earlier survey of the same file version is reused: measuring one
-    reads the whole file. A failed measurement is not remembered, so the next survey tries again.
+    reads the whole file. A doubtful one is reused for `DOUBTFUL_DENSITY_FOR` only.
     """
     densities: dict[int, float] = {}
     for stream in density_candidates(info):
@@ -295,7 +299,7 @@ def _measure_densities(
         if known is not None:
             densities[stream.index] = known
             continue
-        density = density_fn(
+        measured = density_fn(
             tools,
             info.path,
             stream,
@@ -306,16 +310,22 @@ def _measure_densities(
             # subtitles to be added, not the file's own tracks.
             min_cues=1,
         )
-        if not density > 0:
+        if not measured.per_hour > 0:
             # Counts as a sparse forced track: the file is then looked up like one with no English.
             _log.warning(
                 "%s: cue density could not be measured for subtitle stream %d",
                 info.path,
                 stream.index,
             )
-        else:
-            state.set_cue_density(info.path, info.size, info.mtime, stream.index, density)
-        densities[stream.index] = density
+        state.set_cue_density(
+            info.path,
+            info.size,
+            info.mtime,
+            stream.index,
+            measured.per_hour,
+            valid_for=None if measured.settled else DOUBTFUL_DENSITY_FOR,
+        )
+        densities[stream.index] = measured.per_hour
     return densities
 
 

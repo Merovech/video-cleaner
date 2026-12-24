@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ from video_cleaner.decide import Action
 from video_cleaner.probe import AudioStream, MediaInfo, ProbeError, SubtitleStream
 from video_cleaner.progress import Reporter
 from video_cleaner.state import State, Status, SubtitleRecord, SubtitleStatus
+from video_cleaner.subtitles.embedded import CueDensity
 from video_cleaner.survey import CSV_COLUMNS, SurveyResult, run_survey
 from video_cleaner.tools import ToolNotFound, Tools
 
@@ -73,8 +75,9 @@ MediaInfoRule = Callable[[Path], MediaInfo]
 class FakeDensity:
     """Stands in for `measure_cue_density`; remembers every call."""
 
-    def __init__(self, densities: dict[int, float] | None = None) -> None:
+    def __init__(self, densities: dict[int, float] | None = None, settled: bool = True) -> None:
         self.densities = densities or {}
+        self.settled = settled
         self.calls: list[tuple[Path, int, float, int, int]] = []
 
     def __call__(
@@ -87,9 +90,9 @@ class FakeDensity:
         *,
         max_bytes: int,
         min_cues: int,
-    ) -> float:
+    ) -> CueDensity:
         self.calls.append((path, stream.index, duration_s, max_bytes, min_cues))
-        return self.densities.get(stream.index, 0.0)
+        return CueDensity(self.densities.get(stream.index, 0.0), self.settled)
 
 
 def _survey(
@@ -771,7 +774,7 @@ def test_a_missing_ffmpeg_aborts_the_survey(tmp_path: Path) -> None:
     _touch(settings.library_root / "Signs.mkv")
 
     class NoFfmpeg(FakeDensity):
-        def __call__(self, *args: object, **kwargs: object) -> float:
+        def __call__(self, *args: object, **kwargs: object) -> CueDensity:
             raise ToolNotFound("ffmpeg")
 
     state = State.open(settings.state_db)
@@ -965,13 +968,36 @@ def test_a_changed_file_is_measured_again(tmp_path: Path) -> None:
     assert len(again.calls) == 1
 
 
-def test_a_failed_measurement_is_not_remembered(tmp_path: Path) -> None:
+def test_a_track_without_usable_cues_is_not_read_again(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     _touch(settings.library_root / "Signs Only.mkv")
-    _, state = _survey(settings, _forced_film(), FakeDensity())  # 0.0: nothing usable came out
-    again = FakeDensity({3: 400.0})
+    _, state = _survey(settings, _forced_film(), FakeDensity())  # read without an error: 0.0
+    again = FakeDensity()
     _survey(settings, _forced_film(), again, state=state)
-    assert len(again.calls) == 1
+    assert again.calls == []
+
+
+def test_a_doubtful_measurement_is_repeated_after_a_while_not_every_night(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path)
+    _touch(settings.library_root / "Signs Only.mkv")
+    _, state = _survey(settings, _forced_film(), FakeDensity({3: 40.0}, settled=False))
+    next_night = FakeDensity({3: 400.0})
+    _survey(settings, _forced_film(), next_night, state=state)
+    assert next_night.calls == []
+
+    state.close()
+
+    settings = _settings(tmp_path / "expired")
+    _touch(settings.library_root / "Signs Only.mkv")
+    monkeypatch.setattr(survey_module, "DOUBTFUL_DENSITY_FOR", timedelta(seconds=-1))
+    _, state = _survey(settings, _forced_film(), FakeDensity({3: 40.0}, settled=False))
+    later = FakeDensity({3: 400.0})
+    result, _ = _survey(settings, _forced_film(), later, state=state)
+    assert len(later.calls) == 1
+    (row,) = _csv_rows(result.csv_path)
+    assert row["english_subtitle"] == "reclassified"
 
 
 def test_a_remembered_density_is_judged_by_the_current_threshold(tmp_path: Path) -> None:

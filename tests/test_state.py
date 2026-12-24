@@ -1330,6 +1330,16 @@ def test_storing_a_cue_density_again_replaces_it(tmp_path: Path) -> None:
         assert s.cue_density(SUB_PATH, SIZE, MTIME, 3) == 20.0
 
 
+def test_a_cue_density_can_be_valid_for_a_limited_time(tmp_path: Path) -> None:
+    with State.open(tmp_path / "s.db") as s:
+        s.set_cue_density(SUB_PATH, SIZE, MTIME, 3, 10.0, valid_for=timedelta(days=7))
+        assert s.cue_density(SUB_PATH, SIZE, MTIME, 3) == 10.0
+        s.set_cue_density(SUB_PATH, SIZE, MTIME, 3, 10.0, valid_for=timedelta(seconds=-1))
+        assert s.cue_density(SUB_PATH, SIZE, MTIME, 3) is None
+        s.set_cue_density(SUB_PATH, SIZE, MTIME, 3, 20.0)
+        assert s.cue_density(SUB_PATH, SIZE, MTIME, 3) == 20.0
+
+
 def test_version_4_database_migrates_without_losing_rows(tmp_path: Path) -> None:
     db = tmp_path / "v4.db"
     with State.open(db) as s:

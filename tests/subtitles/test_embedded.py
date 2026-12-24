@@ -220,6 +220,10 @@ def test_a_closed_caption_track_does_not_hide_the_forced_candidates() -> None:
     assert density_candidates(media(track(2, codec="eia_608"), forced)) == (forced,)
 
 
+def _per_hour(*args: Any, **kwargs: Any) -> float:
+    return measure_cue_density(*args, **kwargs).per_hour
+
+
 # --- measure_cue_density ----------------------------------------------------------------------
 
 
@@ -255,9 +259,7 @@ def ok(stdout: str, returncode: int = 0) -> ToolResult:
 def test_density_is_cues_per_hour_of_the_extracted_text(monkeypatch: pytest.MonkeyPatch) -> None:
     patch_run_tool(monkeypatch, ok(srt(30)))
     reporter = RecordingReporter()
-    density = measure_cue_density(
-        TOOLS, Path("movie.mkv"), track(2, forced=True), HOUR_S / 2, reporter
-    )
+    density = _per_hour(TOOLS, Path("movie.mkv"), track(2, forced=True), HOUR_S / 2, reporter)
     assert density == pytest.approx(60.0)
 
 
@@ -286,7 +288,7 @@ def test_extraction_command_is_an_argument_list(monkeypatch: pytest.MonkeyPatch)
 
 def test_rejected_text_gives_zero_density(monkeypatch: pytest.MonkeyPatch) -> None:
     patch_run_tool(monkeypatch, ok("<html><body>not a subtitle</body></html>"))
-    density = measure_cue_density(
+    density = _per_hour(
         TOOLS, Path("movie.mkv"), track(2, forced=True), HOUR_S, RecordingReporter()
     )
     assert density == 0.0
@@ -294,7 +296,7 @@ def test_rejected_text_gives_zero_density(monkeypatch: pytest.MonkeyPatch) -> No
 
 def test_empty_output_gives_zero_density(monkeypatch: pytest.MonkeyPatch) -> None:
     patch_run_tool(monkeypatch, ok(""))
-    density = measure_cue_density(
+    density = _per_hour(
         TOOLS, Path("movie.mkv"), track(2, forced=True), HOUR_S, RecordingReporter()
     )
     assert density == 0.0
@@ -302,7 +304,7 @@ def test_empty_output_gives_zero_density(monkeypatch: pytest.MonkeyPatch) -> Non
 
 def test_oversized_output_gives_zero_density(monkeypatch: pytest.MonkeyPatch) -> None:
     patch_run_tool(monkeypatch, ok(srt(30)))
-    density = measure_cue_density(
+    density = _per_hour(
         TOOLS, Path("movie.mkv"), track(2, forced=True), HOUR_S, RecordingReporter(), max_bytes=100
     )
     assert density == 0.0
@@ -310,7 +312,7 @@ def test_oversized_output_gives_zero_density(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_failed_extraction_gives_zero_density(monkeypatch: pytest.MonkeyPatch) -> None:
     patch_run_tool(monkeypatch, ok(srt(30), returncode=1))
-    density = measure_cue_density(
+    density = _per_hour(
         TOOLS, Path("movie.mkv"), track(2, forced=True), HOUR_S, RecordingReporter()
     )
     assert density == 0.0
@@ -318,7 +320,7 @@ def test_failed_extraction_gives_zero_density(monkeypatch: pytest.MonkeyPatch) -
 
 def test_broken_output_handling_gives_zero_density(monkeypatch: pytest.MonkeyPatch) -> None:
     patch_run_tool(monkeypatch, ToolOutputError("extract", "stdout", "reader crashed"))
-    density = measure_cue_density(
+    density = _per_hour(
         TOOLS, Path("movie.mkv"), track(2, forced=True), HOUR_S, RecordingReporter()
     )
     assert density == 0.0
@@ -329,7 +331,7 @@ def test_a_hung_extraction_times_out_and_gives_zero_density(
 ) -> None:
     patch_run_tool(monkeypatch, ToolTimedOut("extract", DENSITY_TIMEOUT_S))
     with caplog.at_level("WARNING", logger="video_cleaner.subtitles.embedded"):
-        density = measure_cue_density(
+        density = _per_hour(
             TOOLS, Path("movie.mkv"), track(2, forced=True), HOUR_S, RecordingReporter()
         )
     assert density == 0.0
@@ -350,9 +352,7 @@ def test_the_extraction_is_given_a_timeout(monkeypatch: pytest.MonkeyPatch) -> N
 
 def test_unusable_duration_gives_zero_density(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = patch_run_tool(monkeypatch, ok(srt(30)))
-    density = measure_cue_density(
-        TOOLS, Path("movie.mkv"), track(2, forced=True), 0.0, RecordingReporter()
-    )
+    density = _per_hour(TOOLS, Path("movie.mkv"), track(2, forced=True), 0.0, RecordingReporter())
     assert density == 0.0
     assert fake.calls == []
 
@@ -363,7 +363,7 @@ def test_real_ffmpeg_extracts_the_embedded_track_and_counts_its_cues(tmp_path: P
     clip = make_clip(tools, tmp_path / "clip.mkv", duration_s=3.0, rich=True)
     reporter = RecordingReporter()
     info = probe(clip, tools, reporter)
-    density = measure_cue_density(tools, clip, info.subtitles[0], info.duration_s, reporter)
+    density = _per_hour(tools, clip, info.subtitles[0], info.duration_s, reporter)
     # The generated track has two cues.
     assert density == pytest.approx(2 / info.duration_s * 3600.0)
 
@@ -377,3 +377,34 @@ def test_a_hostile_file_name_is_escaped_in_the_extraction_label(
     label = fake.calls[0][1]["label"]
     assert "\u202e" not in label and "\u200b" not in label
     assert "evil" in label
+
+
+@pytest.mark.parametrize(
+    ("result", "settled"),
+    [
+        (ToolResult(0, "1\n00:00:01,000 --> 00:00:02,000\nHi.\n", ""), True),
+        (ToolResult(0, "", ""), True),  # an empty track stays empty
+        (ToolResult(0, "1\n00:00:01,000 --> 00:00:02,000\nHi.\n", "I/O error"), False),
+        (ToolResult(0, "", "Error during demuxing: I/O error"), False),
+        (ToolResult(1, "", ""), False),
+    ],
+)
+def test_only_a_measurement_without_errors_is_settled(
+    monkeypatch: pytest.MonkeyPatch, result: ToolResult, settled: bool
+) -> None:
+    monkeypatch.setattr(embedded, "run_tool", lambda *a, **k: result)
+    measured = measure_cue_density(
+        TOOLS, Path("a.mkv"), track(3, forced=True), HOUR_S, RecordingReporter()
+    )
+    assert measured.settled is settled
+
+
+def test_a_timeout_is_not_settled(monkeypatch: pytest.MonkeyPatch) -> None:
+    def hung(*_a: Any, **_k: Any) -> ToolResult:
+        raise ToolTimedOut("extract", 1.0)
+
+    monkeypatch.setattr(embedded, "run_tool", hung)
+    measured = measure_cue_density(
+        TOOLS, Path("a.mkv"), track(3, forced=True), HOUR_S, RecordingReporter()
+    )
+    assert (measured.per_hour, measured.settled) == (0.0, False)

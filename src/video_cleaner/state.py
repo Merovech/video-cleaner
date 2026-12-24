@@ -18,7 +18,7 @@ import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
@@ -126,7 +126,8 @@ CREATE TABLE IF NOT EXISTS subtitles (
 """
 _SUBTITLES_INDEX = "CREATE INDEX IF NOT EXISTS subtitles_status ON subtitles (status)"
 # Cues per hour of a forced subtitle track, keyed on the file version and the stream index.
-# Measuring one reads the whole file over the network, so survey does it once per version.
+# Measuring one reads the whole file over the network, so survey does it once per version;
+# only a doubtful measurement expires.
 _DENSITIES_TABLE = """
 CREATE TABLE IF NOT EXISTS cue_densities (
     path TEXT NOT NULL,
@@ -134,6 +135,7 @@ CREATE TABLE IF NOT EXISTS cue_densities (
     mtime REAL NOT NULL,
     stream INTEGER NOT NULL,
     density REAL NOT NULL,
+    expires TEXT,
     PRIMARY KEY (path, size, mtime, stream)
 )
 """
@@ -783,27 +785,40 @@ class State:
         return result
 
     def cue_density(self, path: Path, size: int, mtime: float, stream: int) -> float | None:
-        """The remembered cues per hour of subtitle *stream* of exactly this file version."""
+        """The remembered cues per hour of subtitle *stream* of exactly this file version; None
+        when there is none or it has expired."""
         key = _key(path)
         with self._tx() as conn:
             row = conn.execute(
                 "SELECT density FROM cue_densities "
-                "WHERE path = ? AND size = ? AND mtime = ? AND stream = ?",
-                (key, size, mtime, stream),
+                "WHERE path = ? AND size = ? AND mtime = ? AND stream = ? "
+                "AND (expires IS NULL OR expires > ?)",
+                (key, size, mtime, stream, _now()),
             ).fetchone()
         return None if row is None else float(row[0])
 
     def set_cue_density(
-        self, path: Path, size: int, mtime: float, stream: int, density: float
+        self,
+        path: Path,
+        size: int,
+        mtime: float,
+        stream: int,
+        density: float,
+        *,
+        valid_for: timedelta | None = None,
     ) -> None:
-        """Remember a measured density (see `cue_density`), replacing an earlier one."""
+        """Remember a measured density (see `cue_density`), replacing an earlier one; for good,
+        or only for *valid_for*."""
         key = _key(path)
+        expires = None
+        if valid_for is not None:
+            expires = (datetime.now(UTC) + valid_for).isoformat(timespec="seconds")
         with self._tx(write=True) as conn:
             conn.execute(
-                "INSERT INTO cue_densities (path, size, mtime, stream, density) "
-                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(path, size, mtime, stream) "
-                "DO UPDATE SET density = excluded.density",
-                (key, size, mtime, stream, density),
+                "INSERT INTO cue_densities (path, size, mtime, stream, density, expires) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(path, size, mtime, stream) "
+                "DO UPDATE SET density = excluded.density, expires = excluded.expires",
+                (key, size, mtime, stream, density, expires),
             )
 
     def reset_subtitle(self, path: Path, size: int, mtime: float) -> None:
