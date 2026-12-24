@@ -77,12 +77,15 @@ that was chosen and everything that was encoded are kept in scratch. Three excep
   instant when `scratch_dir` and `completed_dir` are on one drive, else a copy of the file) and a
   request to OpenSubtitles.
 - Only MKV and MP4 films can be carried on with in the middle. Any other (AVI, for example), and the
-  rare MKV or MP4 whose frames have no usable times, is encoded from the beginning again. If that is
-  stopped a second time, the other films come first from then on.
+  rare MKV or MP4 whose frames have no usable times, is encoded in one pass, from the beginning each
+  time. If that is stopped a second time, the other films come first from then on. A film like this
+  that takes longer than there is between start and stop time is never finished: give it a run
+  without a stop time (`start --path <file>`).
 - Changing `preset`, `crf_min`, `crf_max`, the approved calibration or the ffmpeg version makes the
   paused film start over, and so does a change of the original. The log says why.
 
-A crash or a power cut is treated the same way, and costs at most the last two minutes of film. See
+A crash or a power cut costs at most the last two minutes of film. If no piece was finished yet, or
+the film crashes at the same point again, the other films come first. See
 [Stopping and carrying on](#stopping-and-carrying-on) for how it works and what is checked.
 
 **The first time**, `start` also needs a calibration: it encodes three sample films at four CRFs,
@@ -126,7 +129,7 @@ activated virtual environment). `--help` works on every command.
 | `calibrate --samples N` | Encodes N sample files at CRF 17/20/23/26, scores them with VMAF and writes `calibration.txt` beside the state database and side-by-side clips to `completed_dir\calibration`. |
 | `calibrate --approve --vmaf-target X --crf-max Y` | Approves a VMAF target (`guard_mean_floor` to 100) and a CRF ceiling (`crf_min` to 51). A run uses these instead of the config's `vmaf_target` and `crf_max`. Refused until a `calibrate --samples` sweep has finished. |
 | `run [--until HH:MM] [--max-hours N] [--path X] [--include-unresolved]` | Executes the acknowledged plan, one encode at a time, biggest expected saving first. Stops within seconds at `--until` or after `--max-hours`, in the middle of a film too; the next `run` carries on from there (see [Stopping and carrying on](#stopping-and-carrying-on)). Only one `run` or `calibrate` runs at a time. A queued file whose subtitle is still `wanted` is skipped (the summary says how many); `--include-unresolved` runs those files too, without a subtitle, and a file delivered that way is never looked up afterwards (see [Statuses](#statuses)). A file whose subtitle was found after the run started is also left for the next run (the summary says so; `plan` and `plan --ack` first). |
-| `status` | Shows how the last run ended, which film is paused and how far it is, how many files are left and which is next, the number of files per status, how many files wait on subtitles, whether the plan is acknowledged (and still matches) and the calibration approved, and the last 10 events. |
+| `status` | Shows how the last run ended, which film is paused and how far it is, how many files are left and which is next (or which one is in progress), the number of files per status, how many files wait on subtitles, whether the plan is acknowledged (and still matches) and the calibration approved, and the last 10 events. |
 | `auth [--status] [--clear]` | Stores the OpenSubtitles API key, username and password. It prompts for the three values with hidden input (no value is accepted as an option or an argument), keeps them in the Windows Credential Manager through `keyring` (or, when the system has no usable keyring, or only a `keyrings.alt` backend, one named as plain text, or a chain containing one, in `%LOCALAPPDATA%\video-cleaner\credentials.json`, which only your user can open) and forgets the cached login token. `--status` prints one `[ OK ]` / `[WARN]` line per name saying whether it is set, never a value. `--clear` deletes all four stored names. A store that cannot be read or written gives a `[FAIL]` line naming the kind of error (never a value) and exit code 2. `VC_OPENSUBTITLES_API_KEY`, `VC_OPENSUBTITLES_USERNAME` and `VC_OPENSUBTITLES_PASSWORD` override what is stored. `--status` and `--clear` together are refused. Takes `--config`. Without stored credentials `subs resolve` still uses sidecar files and your local folders and leaves the other files `wanted`. |
 | `subs resolve [--limit N] [--until HH:MM] [--path X]` | Looks up a subtitle for every file whose subtitle is `wanted` (sidecar, local folders, then OpenSubtitles; see [Where subtitles come from](#where-subtitles-come-from)), biggest expected saving first, under its own lock (only one at a time). `--limit N` attempts at most N files this time; `--until HH:MM` starts no new file after that time of day (it rolls to tomorrow when the time has passed); `--path X` only looks at that file or folder (a part of a multi-part film selects the film). At the start it checks that the cached file of every found subtitle (of files no run has delivered, is working on or has decided on, and within `--path`) is still there and unchanged, and sends a missing or changed one back to `wanted` (see [The cache](#the-cache)). A film with a candidate to check has its audio read first, unless its speech data is already saved (see [Where subtitles come from](#where-subtitles-come-from)). It prints one line per file, then `Subtitles: found N, unavailable N, deferred N (allowance), skipped N`, then `Finished` or `Stopped: <reason>`. Running out of the day's allowance, `--limit`, `--until` and Ctrl+C are normal stops; exit code 1 means a problem to fix (the cache folder is not writable, has too little room for reading a film's audio or overlaps a video, or OpenSubtitles failed for three files in a row); 2 a refusal, before anything is looked up (no state database, another `subs resolve` active, a bad option or setting, a cache folder that overlaps the library, a credential store that cannot be read, ffmpeg, ffprobe or mkvmerge not found, or ffsubsync or the speech detector not usable: ffsubsync is started with `--help` and the detector with `--check` (it loads its model) first, with or without credentials, so a broken install reads no audio and costs no download); 130 Ctrl+C. Takes `--config`, `-v`, `-q`, `--log-file` and `--progress` like `run`. |
 | `subs status` | Shows the number of subtitle records per status, the OpenSubtitles downloads left and when they renew (UTC), the files waiting on subtitles and how many wanted subtitles are not looked up because a run has delivered, is working on or has decided on the file. It reads the database only: it does not look at the cache folder. Takes `--config`. |
@@ -257,7 +260,8 @@ file. Only that folder is swept and counted toward `scratch_cap_bytes`, so `scra
 shared folder; a dedicated folder is still recommended.
 
 Everything in that folder is removed when a file is done and at the start of the next run, except
-the encoded pieces of a paused film (`work-<id>\pieces`, see below). They count toward the cap.
+the encoded pieces of a film that is to be carried on with (`work-<id>\pieces`, see below). They
+count toward the cap.
 
 ### Stopping and carrying on
 
@@ -271,17 +275,18 @@ beside them. When the film is carried on with:
 - The encoder starts at the first frame that is missing.
 
 At the end mkvmerge joins the pieces and gives every frame the time it has in the original. (This is
-done for every film, stopped or not. Before, a film whose picture starts a little after 0 could end
-up with its sound out of step by up to that much.) A film that was carried on with has to pass every
-check that others do, and these:
+done for every MKV and MP4 with usable frame times, stopped or not. Before, a film whose picture
+starts a little after 0 could end up with its sound out of step by up to that much.) Such a film has
+to pass every check that others do, and these:
 
-- The output has exactly as many frames as the original, each at its time, and every audio track
-  starts when it did. This applies to every film encoded in pieces.
-- The quality is measured at each point where the encode was carried on, 20 seconds from just before
-  it, on top of the usual windows; no such window may be below `guard_worst_floor`.
+- The output has exactly as many frames as the original shows, each at its time (to 3 ms), and every
+  audio track starts when it did (to 20 ms).
+- If it was carried on with, the quality is measured at each of those points, 20 seconds from just
+  before it, on top of the usual windows. A window below `guard_worst_floor` is encoded once more
+  without a stop, and may not be worse than that by more than 1 VMAF point.
 
-If one of these fails, the pieces are thrown away and the film starts over; that counts as one of its
-three attempts. A stop never counts as an attempt.
+If one of these fails after the film was carried on with, the pieces are thrown away and the film
+starts over; that counts as one of its three attempts. A stop never counts as an attempt.
 
 An MP4 is first remuxed to MKV as a whole, which takes up to a minute or two and the size of the film
 in scratch: mkvmerge shifts the tracks of an MP4 depending on which of them it is given, and this
@@ -302,9 +307,12 @@ the file goes back to the status survey gave it (pending for an encode or remux)
 
 A file that makes a run fail (a tool error or an I/O error on that file) is retried by the next
 run; after the third such failure it is flagged instead, with the last error in its note.
-`plan --retry` also resets that count. Stop conditions that are not the file's fault (scratch
-full, a tool not found, the library or the manifest unreachable) do not count; if a film was in the
-middle of its encode, it is paused and keeps what it has.
+`plan --retry` also resets that count. What was encoded before an I/O error is kept. After a tool
+error it is kept once; if a tool fails on the film again, it starts over, because the pieces may be
+what the tool cannot cope with. Stop conditions that are not the file's fault (scratch full, a tool
+not found, the library or the manifest unreachable) do not count; if a film was in the middle of its
+encode, it is paused and keeps what it has. If scratch is too full for it twice in a row without any
+progress, the other films come first.
 
 ## Subtitles
 
