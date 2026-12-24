@@ -900,7 +900,7 @@ def killed():
 threading.Thread(target=killed, daemon=True).start()
 run_tool([sys.executable, "-c", {tool!r}], label="x", reporter=RecordingReporter())
 """
-    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parent)}
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(__file__).parent), *sys.path])}
     assert subprocess.run([PY, "-c", script], env=env, timeout=30, check=False).returncode != 0  # noqa: S603
     assert held.exists()
     deadline = time.monotonic() + 10

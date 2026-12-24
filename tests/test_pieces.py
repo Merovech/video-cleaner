@@ -501,6 +501,7 @@ def test_a_damaged_piece_and_all_after_it_are_encoded_again(
     encoded = film.encode()
     names = [p.name for p in encoded.video.files]
     assert names[: len(kept) + 1] == [*kept, "r1-00000.mkv"]
+    assert sorted(p.name for p in film.folder.glob("r*.mkv")) == names  # no space is wasted
     assert film.join(encoded) == pytest.approx(film.line.placed, abs=0.0011)
     assert decode_errors(tools, film.output, film.rep) == ""
 
