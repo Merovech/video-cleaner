@@ -310,10 +310,14 @@ class _Job:
         self.error: BaseException | None = None
 
 
+def _never() -> None:
+    """A check that never ends the wait."""
+
+
 def _join(
     thread: threading.Thread,
     timeout: float | None = None,
-    check: Callable[[], None] = lambda: None,
+    check: Callable[[], None] = _never,
 ) -> None:
     """Join in short slices so Ctrl+C is still delivered on Windows. *check* is called between
     them and ends the wait by raising."""
@@ -408,13 +412,14 @@ class Prefetcher:
         The copy notices between chunks, so a read stalled on a dead NAS only stops when the
         read returns. With a *timeout* that expires first, the thread cleans up after itself
         when it does stop and the prefetch stays "in flight" until ``cancel`` is called again.
+        Without one the stop time ends the wait, with the same effect.
         """
         with self._lock:
             job = self._job
         if job is None or job.thread is None:
             return
         job.cancel.set()
-        _join(job.thread, timeout)
+        _join(job.thread, timeout, _never if timeout is not None else stopping.check)
         if job.thread.is_alive():
             return
         with self._lock:

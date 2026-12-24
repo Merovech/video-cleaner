@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-import subprocess
 import sys
 import time
 import types
@@ -14,6 +13,7 @@ from typing import Any, cast
 
 import pytest
 
+from helpers import link_folder
 from video_cleaner.paths import is_link_like
 from video_cleaner.subtitles import local
 from video_cleaner.subtitles.local import (
@@ -601,13 +601,7 @@ def test_index_skips_a_junction_to_a_folder_outside(tmp_path: Path) -> None:
     write(outside / "Secret.2010.srt")
     listed = tmp_path / "listed"
     write(listed / "Real.2011.srt")
-    made = subprocess.run(  # noqa: S603 - fixed arguments, paths made by this test
-        ["cmd", "/c", "mklink", "/J", str(listed / "junction"), str(outside)],  # noqa: S607
-        capture_output=True,
-        check=False,
-    )
-    if made.returncode != 0:
-        pytest.skip("junctions cannot be created here")
+    link_folder(listed / "junction", outside)
 
     assert names_of(index_local_folders([listed], max_bytes=MB)) == ["Real.2011.srt"]
     # Removing the junction itself leaves its target alone.

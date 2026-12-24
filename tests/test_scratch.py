@@ -14,6 +14,7 @@ from typing import IO, Any
 
 import pytest
 
+from helpers import link_folder
 from video_cleaner import scratch, stopping
 from video_cleaner.consolefmt import Level
 from video_cleaner.progress import Progress
@@ -753,6 +754,42 @@ def test_waiting_for_a_prefetch_ends_at_the_stop_time(tmp_path: Path) -> None:
         go_on.set()
         prefetcher.cancel()
     assert list((tmp_path / "scratch").iterdir()) == []
+
+
+def test_giving_up_a_prefetch_ends_at_the_stop_time_and_can_be_done_again(tmp_path: Path) -> None:
+    src = tmp_path / "film.mkv"
+    src.write_bytes(b"x" * 100)
+    hangs, go_on = threading.Event(), threading.Event()
+
+    class Stuck(FakeReporter):
+        def update(self, p: Progress) -> None:
+            hangs.set()
+            go_on.wait(30)
+
+    prefetcher = Prefetcher(ScratchManager(tmp_path / "scratch", 1000), Stuck())
+    prefetcher.start(src)
+    assert hangs.wait(10)
+    try:
+        with stopping.stop_at(datetime.now() + timedelta(seconds=0.5)):
+            with pytest.raises(stopping.StopRequested):
+                prefetcher.cancel()
+            prefetcher.cancel(0.01)  # the end of the run waits, but only this long
+    finally:
+        go_on.set()
+        prefetcher.cancel()
+    assert list((tmp_path / "scratch").iterdir()) == []
+
+
+def test_releasing_a_link_leaves_what_it_points_to(tmp_path: Path) -> None:
+    elsewhere = tmp_path / "library"
+    elsewhere.mkdir()
+    (elsewhere / "film.mkv").write_bytes(b"x")
+    manager = ScratchManager(tmp_path / "scratch", 1000)
+    link = manager.root / "pieces"
+    link_folder(link, elsewhere)
+    with pytest.raises(ValueError, match="outside the scratch root"):
+        manager.release(link)
+    assert (elsewhere / "film.mkv").exists()
 
 
 def test_a_reservation_covers_what_is_there_already(tmp_path: Path) -> None:

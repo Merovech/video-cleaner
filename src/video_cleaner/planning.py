@@ -309,7 +309,17 @@ def queue_line(state: State) -> str:
     if queue:
         name = printable(queue[0].path.name)
         line = f"Queue: {counted(len(queue), 'file')} left"
-        if queue[0].status is Status.PAUSED:
+        started = next((rec for rec in queue if rec.status in IN_PROGRESS), None)
+        if started is not None:
+            # Whether it is carried on with first depends on what a crash left of it, and only
+            # the next run looks at that. So what comes next is not said.
+            name = printable(started.path.name)
+            note = printable(", ".join(filter(None, (started.status.value, started.note))), 300)
+            line = (
+                f"In progress: {name} ({note}); if no run is going on, it was cut off there and "
+                f"the next one picks it up again. {line}"
+            )
+        elif queue[0].status is Status.PAUSED:
             note = printable(queue[0].note, 300)
             line = f"Paused: {name} ({note}); it is carried on with first. {line}"
         else:

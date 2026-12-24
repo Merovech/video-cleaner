@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from helpers import link_folder
 from media import RecordingReporter
 from test_runner import (
     START,
@@ -635,8 +636,6 @@ def test_a_paused_film_keeps_its_place_in_the_completed_folder(
 def test_cleaning_up_does_not_follow_a_junction(
     settings: Settings, state: State, tmp_path: Path
 ) -> None:
-    import _winapi
-
     src = _film(settings, state)
     _stop(settings, state)
     folder = runner_module._work_folder(settings, _status(state, src))
@@ -644,7 +643,7 @@ def test_cleaning_up_does_not_follow_a_junction(
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     (elsewhere / "precious.txt").write_bytes(b"not ours")
-    _winapi.CreateJunction(str(elsewhere), str(folder))
+    link_folder(folder, elsewhere)
     _run(settings, state, _fakes(), only=_film(settings, state, "b.mkv"))
     assert (elsewhere / "precious.txt").is_file()
 

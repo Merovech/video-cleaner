@@ -38,6 +38,16 @@ def call_beside_a_fifo(path: Path, call: Callable[[], T]) -> T:
             raise AssertionError("the call waited on the FIFO") from None
 
 
+def link_folder(link: Path, target: Path) -> None:
+    """Make *link* a link to the folder *target*: a junction on Windows, which needs no rights."""
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
 def synthetic_speech(seed: int = 7, seconds: int = 600) -> tuple[npt.NDArray[np.bool_], list[Cue]]:
     """Speech data with irregular dialogue, and the subtitle that fits it exactly."""
     rng = np.random.default_rng(seed)

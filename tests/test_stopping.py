@@ -110,3 +110,19 @@ def test_a_copy_stops_between_chunks_and_leaves_nothing(tmp_path: Path) -> None:
     finally:
         scratch._REPORT_INTERVAL_S = original
     assert [p.name for p in tmp_path.iterdir()] == ["film.mkv"]
+
+
+def test_a_pause_ends_at_the_stop_time() -> None:
+    started = time.monotonic()
+    with (
+        stopping.stop_at(datetime.now() + timedelta(seconds=0.5)),
+        pytest.raises(StopRequested),
+    ):
+        stopping.sleep(60)
+    assert time.monotonic() - started < 5
+
+
+def test_a_pause_lasts_as_long_as_it_should() -> None:
+    started = time.monotonic()
+    stopping.sleep(0.3)
+    assert 0.3 <= time.monotonic() - started < 5

@@ -356,6 +356,37 @@ def test_the_stop_time_reaches_the_lookup_and_the_run(
     assert "Queue: 1 file left" in text and "next: a.avi" in text
 
 
+@pytest.mark.parametrize("step", ["survey", "subtitles", "plan"])
+def test_the_stop_time_counts_in_every_step_before_the_run(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    rig.film()
+    with rig.state() as state:
+        state.approve_calibration(94.5, 23)
+    _deadline(monkeypatch, datetime.now() + timedelta(hours=5))
+    due: dict[str, bool] = {}
+
+    def noted(name: str) -> None:
+        signal = stopping._stop_due
+        due[name] = signal is not None
+
+    real_survey, real_accept = survey.run_survey, planning.accept_plan
+
+    def run_survey(*args: Any, **kwargs: Any) -> survey.SurveyResult:
+        noted("survey")
+        return real_survey(*args, **kwargs)
+
+    def accept(*args: Any) -> planning.PlanChanges:
+        noted("plan")
+        return real_accept(*args)
+
+    monkeypatch.setattr(survey, "run_survey", run_survey)
+    monkeypatch.setattr(planning, "accept_plan", accept)
+    rig.job_effect = lambda _state: noted("subtitles")
+    rig.start("--until", "07:00")
+    assert due[step]
+
+
 def test_a_stopped_film_is_named_and_the_next_start_carries_on_with_it(rig: Rig) -> None:
     film = rig.film()
     rig.film("b.avi")

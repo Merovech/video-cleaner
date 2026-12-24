@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import threading
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -1040,6 +1042,35 @@ def test_a_stop_before_probing_changes_nothing_and_flags_nothing(tmp_path: Path)
             )
         assert probed == []
         assert state.records() == []
+
+
+def test_the_survey_does_not_end_before_its_last_probe_has(tmp_path: Path) -> None:
+    """A probe that goes on after the stop signal was taken back would never be stopped."""
+    settings = _settings(tmp_path)
+    for name in ("a.mkv", "b.mkv"):
+        _touch(settings.library_root / name)
+    both, running = threading.Barrier(2, timeout=10), [0]
+
+    def rule(p: Path) -> MediaInfo:
+        running[0] += 1
+        both.wait()
+        if p.name == "a.mkv":
+            raise stopping.StopRequested
+        time.sleep(0.5)
+        running[0] = 0
+        raise stopping.StopRequested
+
+    with State.open(settings.state_db) as state, pytest.raises(stopping.StopRequested):
+        run_survey(
+            settings,
+            FAKE_TOOLS,
+            state,
+            RecordingReporter(),
+            probe_fn=_fake_probe({"a.mkv": rule, "b.mkv": rule}),
+            hash_fn=lambda _p: None,
+            density_fn=FakeDensity(),
+        )
+    assert running == [0]
 
 
 def test_a_stop_before_a_track_is_measured_measures_nothing(tmp_path: Path) -> None:

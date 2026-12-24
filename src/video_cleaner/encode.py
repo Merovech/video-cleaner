@@ -9,6 +9,7 @@ for the mux step, which copies them from the source untouched.
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import logging
 import math
@@ -478,7 +479,8 @@ def search_crf(
             ]
         finally:
             for enc in encodes:
-                enc.encoded.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):  # they go with the folder
+                    enc.encoded.unlink(missing_ok=True)
         points.append((crf, sum(scores) / len(scores)))
         sizes.append((crf, sum(enc.encoded_bytes for enc in encodes)))
     chosen = choose_crf(points, settings.vmaf_target, settings.crf_min, settings.crf_max)

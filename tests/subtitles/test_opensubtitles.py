@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import time
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
@@ -15,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from media import RecordingReporter
-from video_cleaner import __version__
+from video_cleaner import __version__, stopping
 from video_cleaner.credentials import TOKEN, CredentialError, OpenSubtitlesCredentials
 from video_cleaner.logging_setup import redact
 from video_cleaner.subtitles import opensubtitles as module
@@ -1678,3 +1680,50 @@ def test_the_host_rule_follows_the_domain_it_is_given() -> None:
     )
     assert https_host("https://dl.opensubtitles.com/x", "opensubtitles.example") is None
     assert https_host("https://dl.opensubtitles.example/x") is None  # the default domain
+
+
+# --- the stop time ----------------------------------------------------------------------------
+
+
+def _at_the_stop_time() -> contextlib.AbstractContextManager[None]:
+    return stopping.stop_at(datetime(2026, 1, 1))
+
+
+def test_nothing_is_asked_for_after_the_stop_time() -> None:
+    h = Harness(token="t")
+    with _at_the_stop_time():
+        with pytest.raises(stopping.StopRequested):
+            h.client.search(moviehash=HASH, title=None, year=None)
+        with pytest.raises(stopping.StopRequested):
+            h.client.download(a_result(42), max_bytes=1000)
+    assert h.transport.requests == []
+
+
+def test_a_download_that_was_counted_is_fetched_even_if_the_stop_time_comes() -> None:
+    h = Harness(fx("login_ok.json"), fx("download_ok.json"), reply(200, b"subtitle bytes"))
+
+    def clock() -> datetime:
+        return datetime(2026, 1, 1, 12 if len(h.transport.requests) < 2 else 14)
+
+    with stopping.stop_at(datetime(2026, 1, 1, 13), clock):
+        assert h.client.download(a_result(42), max_bytes=1000) == b"subtitle bytes"
+    h.done()
+
+
+def test_waiting_to_try_again_ends_at_the_stop_time() -> None:
+    """The server can ask for two minutes, three times."""
+    transport = FakeTransport(fx("login_ok.json"), reply(429, b"", {"Retry-After": "100"}))
+    client = OpenSubtitlesClient(
+        OpenSubtitlesCredentials(API_KEY, USERNAME, PASSWORD),
+        MemoryStore(),
+        transport,
+        RecordingReporter(),
+        now=lambda: NOW,
+    )
+    started = time.monotonic()
+    with (
+        stopping.stop_at(datetime.now() + timedelta(seconds=0.5)),
+        pytest.raises(stopping.StopRequested),
+    ):
+        client.search(moviehash=HASH, title=None, year=None)
+    assert time.monotonic() - started < 10

@@ -880,3 +880,32 @@ def test_run_captured_uses_the_folder_it_is_given(tmp_path: Path) -> None:
 def test_run_captured_times_out() -> None:
     with pytest.raises(subprocess.TimeoutExpired):
         tools.run_captured([sys.executable, "-c", "import time; time.sleep(30)"], timeout_s=0.5)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="done on Windows only")
+def test_a_tool_ends_when_this_process_is_killed(tmp_path: Path) -> None:
+    """Task Manager or a crash gives no chance to stop it; it would encode on for hours."""
+    held = tmp_path / "held"
+    tool = f"import time; f = open({str(held)!r}, 'w'); print('up', flush=True); time.sleep(30)"
+    script = f"""
+import os, pathlib, signal, sys, threading, time
+from media import RecordingReporter
+from video_cleaner.tools import run_tool
+
+def killed():
+    while not pathlib.Path({str(held)!r}).exists():
+        time.sleep(0.05)
+    os.kill(os.getpid(), signal.SIGTERM)  # on Windows this is what Task Manager does
+
+threading.Thread(target=killed, daemon=True).start()
+run_tool([sys.executable, "-c", {tool!r}], label="x", reporter=RecordingReporter())
+"""
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parent)}
+    assert subprocess.run([PY, "-c", script], env=env, timeout=30, check=False).returncode != 0  # noqa: S603
+    assert held.exists()
+    deadline = time.monotonic() + 10
+    while held.exists() and time.monotonic() < deadline:
+        with contextlib.suppress(PermissionError):  # the tool still runs and has it open
+            held.unlink()
+        time.sleep(0.1)
+    assert not held.exists()

@@ -540,6 +540,7 @@ def run_tool(
     stopped (terminated, then killed) once it has run that long and `ToolTimedOut` is raised;
     None waits for as long as the tool takes. When the stop time comes (`stopping.stop_at`) the
     child is stopped the same way and `StopRequested` is raised; past it, nothing is started.
+    On Windows the child also ends when this process is killed.
 
     Raises `ToolFailed` on a non-zero exit when *check* is true, `ToolTimedOut` when *timeout_s*
     passes, `ToolNotFound` if the executable does not exist, and `ToolOutputError` if the
@@ -572,6 +573,7 @@ def run_tool(
     except FileNotFoundError as exc:
         raise ToolNotFound(str(cmd[0]), "executable does not exist") from exc
     power.lower_priority(proc.pid)
+    power.end_with_this_process(proc)
 
     if proc.stdout is None or proc.stderr is None:  # pragma: no cover - PIPE always sets them
         raise RuntimeError("subprocess pipes were not created")
