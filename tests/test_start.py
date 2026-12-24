@@ -344,7 +344,18 @@ def test_a_failed_lookup_does_not_block_encoding(
     assert result.exit_code == 0, result.output
     assert rig.status(ready) is Status.COMPLETED
     assert rig.status(waiting) is Status.PENDING
-    assert "waiting on subtitles" in _flat(result)
+    text = _flat(result)
+    assert "1 file waiting on subtitles skipped" in text
+    assert "Queue: empty; 1 file waiting on subtitles" in text
+
+
+def test_a_lookup_that_leaves_files_waiting_says_how_many(rig: Rig) -> None:
+    rig.film("a.avi")
+    rig.film("b.avi")
+    rig.job_effect = lambda _state: None  # one failed request each: both stay wanted
+    rig.job_result = JobSummary(0, 0, 0, 0, "")
+    text = _flat(rig.start())
+    assert "skipped 0; 2 files still waiting" in text
 
 
 def test_a_broken_aligner_is_a_warning(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -500,5 +511,8 @@ def test_status_opens_with_the_last_run_and_the_queue(rig: Rig) -> None:
         rig._nothing_found(state)
     result = CliRunner().invoke(cli_module.app, ["status", "--config", str(rig.config)])
     first, second = result.output.splitlines()[:2]
-    assert first.startswith("Last run: ") and "queue finished; completed 1" in first
+    # Local time, to the minute (the run ended moments ago, perhaps in the previous one).
+    now = datetime.now()
+    stamps = [f"{t:%Y-%m-%d %H:%M}" for t in (now, now - timedelta(minutes=1))]
+    assert first.startswith(tuple(f"Last run: {s}, queue finished; completed 1" for s in stamps))
     assert second.startswith("Queue: 1 file left") and second.endswith("next: Next Film.avi")

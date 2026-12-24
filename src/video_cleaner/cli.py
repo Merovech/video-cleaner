@@ -460,7 +460,7 @@ def _print_run_summary(
         n = summary.waiting_on_subtitles
         print_tagged(
             Level.INFO,
-            f"{counted(n, 'file')} waiting on subtitles were skipped "
+            f"{counted(n, 'file')} waiting on subtitles skipped "
             "(`run --include-unresolved` runs them without one)",
         )
 
@@ -619,6 +619,12 @@ def start(
 LAST_EVENTS = 10
 
 
+def _local_time(line: str) -> str:
+    """*line* (an ISO timestamp, then words) with the time as the clock on the wall shows it."""
+    when, _, words = line.partition(" ")
+    return f"{datetime.fromisoformat(when).astimezone():%Y-%m-%d %H:%M}, {words}"
+
+
 @app.command()
 def status(config: ConfigOption = None) -> None:
     """Show file counts, plan and calibration approval, and the latest events."""
@@ -638,7 +644,7 @@ def status(config: ConfigOption = None) -> None:
             queue = planning.queue_line(state)
     except StateError as exc:
         _fail(str(exc))
-    _say(f"Last run: {last_run or 'none yet'}")
+    _say(f"Last run: {'none yet' if last_run is None else _local_time(last_run)}")
     _say(queue)
     _say(f"Files: {sum(counts.values())} (stale history left out)")
     for st, n in counts.items():

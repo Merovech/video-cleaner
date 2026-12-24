@@ -281,23 +281,30 @@ def queue_order(records: Iterable[FileRecord]) -> list[FileRecord]:
     return sorted(records, key=lambda r: (r.status is Status.RETRY, -r.est_saving_bytes))
 
 
+def _split_queue(state: State) -> tuple[list[FileRecord], int]:
+    """The files a run started now would work on, in order, and how many more it would leave out
+    because their subtitle is still to be looked up."""
+    wanted = {record_key(sub) for sub in state.wanted_subtitles()}
+    queued = [
+        rec for rec in state.records(Status.PENDING, Status.RETRY) if rec.decision in WORK_DECISIONS
+    ]
+    ready = [rec for rec in queued if record_key(rec) not in wanted]
+    return queue_order(ready), len(queued) - len(ready)
+
+
 def work_queue(state: State) -> list[FileRecord]:
     """The files a run started now would work on, in order; those waiting on a subtitle lookup
     are left out."""
-    waiting = {record_key(sub) for sub in state.wanted_subtitles()}
-    return queue_order(
-        rec
-        for rec in state.records(Status.PENDING, Status.RETRY)
-        if rec.decision in WORK_DECISIONS and record_key(rec) not in waiting
-    )
+    return _split_queue(state)[0]
 
 
 def queue_line(state: State) -> str:
     """One line on what is left to do and what a run started now would take first."""
-    queue = work_queue(state)
-    if not queue:
-        return "Queue: empty"
-    return f"Queue: {counted(len(queue), 'file')} left; next: {printable(queue[0].path.name)}"
+    queue, waiting = _split_queue(state)
+    line = "Queue: empty"
+    if queue:
+        line = f"Queue: {counted(len(queue), 'file')} left; next: {printable(queue[0].path.name)}"
+    return f"{line}; {counted(waiting, 'file')} waiting on subtitles" if waiting else line
 
 
 # --- accepting a plan ----------------------------------------------------------------------

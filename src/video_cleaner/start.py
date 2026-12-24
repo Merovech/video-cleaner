@@ -178,7 +178,12 @@ def _look_up(
     reason = done.summary.stopped_reason
     if reason == job.INTERRUPTED:
         raise KeyboardInterrupt
-    line = done.summary.describe() + (f"; stopped: {reason}" if reason else "")
+    line = done.summary.describe()
+    left = job.open_lookups(state, only)
+    if left:
+        line += f"; {counted(left, 'file')} still waiting"
+    if reason:
+        line += f"; stopped: {reason}"
     report_done(_log, reporter, line, Level.WARN if job.is_failure(reason) else Level.INFO)
 
 
