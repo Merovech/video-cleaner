@@ -24,6 +24,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from video_cleaner import stopping
 from video_cleaner.paths import is_under
 from video_cleaner.paths import name_key as _key
 from video_cleaner.progress import Progress, Reporter
@@ -197,9 +198,15 @@ def copy_with_progress(
 
     Raises `SourceChanged` if the source's size or mtime differs after the copy, `ScratchFull`
     if the destination volume is full, and re-raises anything else. On any error (including
-    KeyboardInterrupt) the partial file is removed and *dest* is never created or replaced.
+    KeyboardInterrupt and `StopRequested`, which is checked between chunks) the partial file is
+    removed and *dest* is never created or replaced.
     """
-    return _copy(src, dest, reporter, chunk, None)
+
+    def stop_time_has_come() -> bool:
+        stopping.check()  # raises; a foreground copy has no other reason to be cancelled
+        return False
+
+    return _copy(src, dest, reporter, chunk, stop_time_has_come)
 
 
 class ScratchManager:

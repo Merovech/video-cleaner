@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
-from video_cleaner import power
+from video_cleaner import power, stopping
 from video_cleaner.logging_setup import redact
 from video_cleaner.progress import Progress, Reporter, parse_mkvmerge_progress
 
@@ -397,14 +397,15 @@ def heartbeat(
 def _wait_interruptibly(proc: subprocess.Popen[str], label: str, timeout_s: float | None) -> int:
     """`proc.wait()` in slices of `_WAIT_SLICE_S`, so a KeyboardInterrupt is never stuck.
 
-    Raises `ToolTimedOut` once *timeout_s* seconds have passed (never, if it is None); the
-    caller stops the process.
+    Raises `ToolTimedOut` once *timeout_s* seconds have passed (never, if it is None) and
+    `StopRequested` once the stop time has come (`stopping`); the caller stops the process.
     """
     deadline = None if timeout_s is None else time.monotonic() + timeout_s
     while True:
         try:
             return proc.wait(timeout=_WAIT_SLICE_S)
         except subprocess.TimeoutExpired:
+            stopping.check()
             if timeout_s is not None and deadline is not None and time.monotonic() >= deadline:
                 raise ToolTimedOut(label, timeout_s) from None
 
@@ -537,7 +538,8 @@ def run_tool(
     way it goes through `filtered_environ` (no credentials reach a tool), and this process's
     environment is never changed. With *timeout_s* the child is
     stopped (terminated, then killed) once it has run that long and `ToolTimedOut` is raised;
-    None waits for as long as the tool takes.
+    None waits for as long as the tool takes. When the stop time comes (`stopping.stop_at`) the
+    child is stopped the same way and `StopRequested` is raised; past it, nothing is started.
 
     Raises `ToolFailed` on a non-zero exit when *check* is true, `ToolTimedOut` when *timeout_s*
     passes, `ToolNotFound` if the executable does not exist, and `ToolOutputError` if the
@@ -546,6 +548,7 @@ def run_tool(
     errors are raised after the process has exited and the readers are done; the pipes are always
     drained meanwhile.
     """
+    stopping.check()
     cmd_text = redact(subprocess.list2cmdline([str(part) for part in cmd]))
     _log.debug("run [%s]: %s", label, cmd_text)
     started = time.monotonic()
