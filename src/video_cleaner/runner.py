@@ -134,7 +134,6 @@ SUBTITLE_GONE_NOTE = "subtitle no longer available; nothing left to do for this 
 # mkvmerge exits 1 for warnings (the output is fine) and 2 for errors.
 MKVMERGE_ERROR_EXIT = 2
 
-_WORK_DECISIONS = frozenset({Action.ENCODE.value, Action.REMUX.value})
 _HHMM = re.compile(r"(\d{1,2}):(\d{2})")
 # Names this module (and the Prefetcher, and calibration) create in the tool scratch folder;
 # the startup sweep removes every one of them and touches nothing else.
@@ -527,7 +526,7 @@ class _Runner:
     ) -> bool:
         key = record_key(rec)
         return (
-            rec.decision in _WORK_DECISIONS
+            rec.decision in planning.WORK_DECISIONS
             and key not in self.attempted
             and key not in waiting
             and not self._changed(key, found)
@@ -541,7 +540,7 @@ class _Runner:
         for rec in self.state.records(Status.PENDING, Status.RETRY):
             key = record_key(rec)
             if (
-                rec.decision in _WORK_DECISIONS
+                rec.decision in planning.WORK_DECISIONS
                 and key not in self.attempted
                 and self.in_scope(rec)
                 and self._changed(key, found)
@@ -560,19 +559,16 @@ class _Runner:
         keys = (
             record_key(rec)
             for rec in self.state.records(Status.PENDING, Status.RETRY)
-            if rec.decision in _WORK_DECISIONS and self.in_scope(rec)
+            if rec.decision in planning.WORK_DECISIONS and self.in_scope(rec)
         )
         return sum(1 for key in keys if key in waiting and key not in self.attempted)
 
     def _next(self) -> FileRecord | None:
         waiting = self._waiting()
         found = self._found()
-        for status in (Status.PENDING, Status.RETRY):
-            records = [r for r in self.state.records(status) if self._wanted(r, waiting, found)]
-            if records:
-                # records() is ordered by path, so equal savings keep a stable order
-                return max(records, key=lambda r: r.est_saving_bytes)
-        return None
+        records = self.state.records(Status.PENDING, Status.RETRY)
+        queue = planning.queue_order(r for r in records if self._wanted(r, waiting, found))
+        return queue[0] if queue else None
 
     # -- targets and collisions -----------------------------------------------------------
 
@@ -587,7 +583,7 @@ class _Runner:
     def claim_targets(self) -> None:
         """Map every planned output name to the records that would write it."""
         for rec in self.state.records(Status.PENDING, Status.RETRY, Status.COMPLETED):
-            if rec.decision not in _WORK_DECISIONS:
+            if rec.decision not in planning.WORK_DECISIONS:
                 continue
             try:
                 target = self._target(rec)

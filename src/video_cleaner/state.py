@@ -174,6 +174,7 @@ CREATE TABLE IF NOT EXISTS events (
 )
 
 _PLAN_HASH_KEY = "plan_ack_hash"
+_PLAN_ACCEPTED_KEY = "plan_ack_content"
 _QUOTA_REMAINING_KEY = "subtitle_quota_remaining"
 _QUOTA_RESET_KEY = "subtitle_quota_reset_at"
 _CALIBRATION_KEY = "calibration"
@@ -887,13 +888,20 @@ class State:
 
     # -- plan acknowledgement and events ----------------------------------------------------
 
-    def acknowledge_plan(self, plan_hash: str) -> None:
+    def acknowledge_plan(self, plan_hash: str, content: str = "") -> None:
+        """Record *plan_hash* as acknowledged, with *content*, what the plan said (see
+        `planning.accept_plan`); the two are stored together so they never disagree."""
         with self._tx(write=True) as conn:
             self._set_meta(conn, _PLAN_HASH_KEY, plan_hash)
+            self._set_meta(conn, _PLAN_ACCEPTED_KEY, content)
             self._event(conn, f"plan acknowledged: {plan_hash}")
 
     def plan_acknowledged(self) -> str | None:
         return self._meta(_PLAN_HASH_KEY)
+
+    def plan_content(self) -> str:
+        """The *content* given with the last `acknowledge_plan`, or "" for none."""
+        return self._meta(_PLAN_ACCEPTED_KEY) or ""
 
     def _meta(self, key: str) -> str | None:
         with self._tx() as conn:

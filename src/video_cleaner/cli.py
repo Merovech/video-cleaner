@@ -340,7 +340,7 @@ def plan(
                     )
                 if not report.rows:
                     _fail("the plan is empty: run `survey` first")
-                state.acknowledge_plan(current)
+                planning.accept_plan(state, report)
                 _say(f"Plan acknowledged: {current}")
                 return
             digest = planning.write_plan_report(report, csv_path)

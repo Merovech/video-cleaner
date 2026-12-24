@@ -17,15 +17,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from pathlib import Path
 
 from video_cleaner.atomicio import write_csv_atomic, write_text_atomic
 from video_cleaner.decide import DV5_REPLACE_REASON, Action
 from video_cleaner.manifest import ManifestEntry, check_unchanged
 from video_cleaner.multipart import find_part_groups
+from video_cleaner.paths import record_key
 from video_cleaner.state import FileRecord, State, Status, SubtitleStatus
 
 PLAN_CSV = "plan.csv"
@@ -73,6 +75,11 @@ _DEFAULT_REASON = {
     Action.LEAVE_ALONE.value: "nothing to do",
     Action.FLAG.value: "flagged (no reason recorded)",
 }
+# The decisions a run acts on; everything else is never touched.
+WORK_DECISIONS = frozenset({Action.ENCODE.value, Action.REMUX.value})
+_TOTALS_ORDER = tuple(
+    a.value for a in (Action.ENCODE, Action.REMUX, Action.LEAVE_ALONE, Action.FLAG)
+)
 # Work not finished yet: what the estimated saving still stands for.
 _OUTSTANDING = frozenset(
     {
@@ -261,6 +268,135 @@ def plan_hash(report: PlanReport) -> str:
     canonical = [_hash_row(row) for row in sorted(report.rows, key=lambda r: r.path.as_posix())]
     text = json.dumps(canonical, ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+# --- the work queue ------------------------------------------------------------------------
+
+
+def queue_order(records: Iterable[FileRecord]) -> list[FileRecord]:
+    """The order a run takes *records* in: new work before retries, then the largest expected
+    saving first (equal savings keep the order given)."""
+    return sorted(records, key=lambda r: (r.status is Status.RETRY, -r.est_saving_bytes))
+
+
+def work_queue(state: State) -> list[FileRecord]:
+    """The files a run started now would work on, in order; those waiting on a subtitle lookup
+    are left out."""
+    waiting = {record_key(sub) for sub in state.wanted_subtitles()}
+    return queue_order(
+        rec
+        for rec in state.records(Status.PENDING, Status.RETRY)
+        if rec.decision in WORK_DECISIONS and record_key(rec) not in waiting
+    )
+
+
+# --- accepting a plan ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Accepted:
+    """What an accepted plan said about one file, as far as a later plan is compared with it."""
+
+    action: str
+    subtitle: str
+    subtitle_sha256: str
+    join: str  # the name of the joined file, "" for a file that is not a multi-part movie
+    parts: str
+
+
+@dataclass(frozen=True)
+class PlanChanges:
+    """How a newly accepted plan differs from the one accepted before it."""
+
+    changed: bool
+    parts: tuple[str, ...]
+
+    def describe(self) -> str:
+        if not self.changed:
+            return "unchanged since it was last accepted"
+        return ", ".join(self.parts) or "sizes or reasons only"
+
+
+def _accepted_rows(report: PlanReport) -> dict[str, _Accepted]:
+    joins = {g.parts[0]: g.output_name for g in report.groups if g.parts}
+    return {
+        row.path.as_posix(): _Accepted(
+            row.action,
+            row.subtitle,
+            row.subtitle_sha256,
+            joins.get(row.path, ""),
+            "\n".join(p.as_posix() for p in row.parts),
+        )
+        for row in report.rows
+    }
+
+
+def _stored_rows(text: str) -> dict[str, _Accepted] | None:
+    """The rows `accept_plan` stored, or None when there are none or they are unreadable."""
+    try:
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            return None
+        rows = {path: _Accepted(*values) for path, values in data.items()}
+    except (ValueError, TypeError):
+        return None
+    if not all(isinstance(v, str) for row in rows.values() for v in astuple(row)):
+        return None
+    return rows
+
+
+def _tally(counts: Counter[str]) -> str:
+    return ", ".join(f"{n} {name}" for name, n in sorted(counts.items()))
+
+
+def _differences(old: dict[str, _Accepted], new: dict[str, _Accepted]) -> tuple[str, ...]:
+    parts: list[str] = []
+    added = [row for path, row in new.items() if path not in old]
+    if added:
+        parts.append(f"{len(added)} new ({_tally(Counter(row.action for row in added))})")
+    gone = sum(1 for path in old if path not in new)
+    if gone:
+        parts.append(f"{gone} gone")
+    kept = [(old[path], row) for path, row in new.items() if path in old]
+    moves = Counter(
+        f"{was.action} -> {now.action}" for was, now in kept if was.action != now.action
+    )
+    if moves:
+        parts.append(_tally(moves))
+    subtitles = Counter(
+        f"subtitle {now.subtitle or 'no longer needed'}"
+        if was.subtitle != now.subtitle
+        else "subtitle replaced"
+        for was, now in kept
+        if (was.subtitle, was.subtitle_sha256) != (now.subtitle, now.subtitle_sha256)
+    )
+    if subtitles:
+        parts.append(_tally(subtitles))
+    joins = [
+        row.join
+        for path, row in new.items()
+        if row.join and (path not in old or old[path].parts != row.parts)
+    ]
+    if joins:
+        noun = "join" if len(joins) == 1 else "joins"
+        parts.append(f"{len(joins)} new {noun} ({', '.join(joins)})")
+    return tuple(parts)
+
+
+def accept_plan(state: State, report: PlanReport) -> PlanChanges:
+    """Acknowledge *report* as the plan runs may act on, and say how it differs from the last
+    accepted one (from nothing: its totals)."""
+    digest = plan_hash(report)
+    rows = _accepted_rows(report)
+    before = _stored_rows(state.plan_content())
+    changed = digest != state.plan_acknowledged()
+    if before is None:
+        parts = tuple(f"{report.counts[a]} {a}" for a in _TOTALS_ORDER)
+    else:
+        parts = _differences(before, rows)
+    content = json.dumps({path: astuple(row) for path, row in rows.items()}, ensure_ascii=True)
+    state.acknowledge_plan(digest, content)
+    return PlanChanges(changed, parts)
 
 
 # --- files ---------------------------------------------------------------------------------
