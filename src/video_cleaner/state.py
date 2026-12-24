@@ -175,6 +175,7 @@ CREATE TABLE IF NOT EXISTS events (
 
 _PLAN_HASH_KEY = "plan_ack_hash"
 _PLAN_ACCEPTED_KEY = "plan_ack_content"
+_LAST_RUN_KEY = "last_run"
 _QUOTA_REMAINING_KEY = "subtitle_quota_remaining"
 _QUOTA_RESET_KEY = "subtitle_quota_reset_at"
 _CALIBRATION_KEY = "calibration"
@@ -902,6 +903,15 @@ class State:
     def plan_content(self) -> str:
         """The *content* given with the last `acknowledge_plan`, or "" for none."""
         return self._meta(_PLAN_ACCEPTED_KEY) or ""
+
+    def record_last_run(self, how: str) -> None:
+        """Note (no event line) when and how the last run ended."""
+        with self._tx(write=True) as conn:
+            self._set_meta(conn, _LAST_RUN_KEY, f"{_now()} {how}")
+
+    def last_run(self) -> str | None:
+        """When and how the last run ended (an ISO timestamp, then words), or None if never."""
+        return self._meta(_LAST_RUN_KEY)
 
     def _meta(self, key: str) -> str | None:
         with self._tx() as conn:

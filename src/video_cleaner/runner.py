@@ -49,7 +49,7 @@ from typing import Any
 
 from video_cleaner import encode, logarchive, planning, quality
 from video_cleaner.config import Settings
-from video_cleaner.consolefmt import Level
+from video_cleaner.consolefmt import Level, gib
 from video_cleaner.decide import Action, decide
 from video_cleaner.encode import CrfSearchResult, EncodeError
 from video_cleaner.instancelock import instance_lock, lock_path_for
@@ -292,6 +292,13 @@ class RunSummary:
     # Queued files this run left alone because they changed after it started (a subtitle was
     # found for them, or the plan was updated): the plan they were acknowledged under is gone.
     changed_since_start: int = 0
+
+    @property
+    def outcome(self) -> str:
+        """Why the run ended, in words."""
+        if self.stop_reason:
+            return self.stop_reason
+        return "stop time reached" if self.stopped_by_deadline else "queue finished"
 
 
 def deadline_from(until: str | None, max_hours: float | None, now: datetime) -> datetime | None:
@@ -1293,6 +1300,7 @@ def run_queue(
     pipeline: Pipeline | None = None,
     current_log: Path | None = None,
     include_unresolved: bool = False,
+    lock_held: bool = False,
 ) -> RunSummary:
     """Work through the queue until it is empty, the deadline passes or a stop condition hits.
 
@@ -1308,7 +1316,8 @@ def run_queue(
     another run or calibration holds the single-instance lock. The deadline is checked
     before each file; the file in progress always finishes. KeyboardInterrupt leaves the
     current record in its in-progress status (the next run retries it), cleans its scratch and
-    propagates.
+    propagates. How the run ended is recorded (`State.last_run`). *lock_held*: the caller holds
+    the single-instance lock already.
     """
     pipeline = pipeline or Pipeline()
     acknowledged = state.plan_acknowledged()
@@ -1320,20 +1329,28 @@ def run_queue(
         raise PlanNotAcknowledged(planning.PLAN_CHANGED)
     settings = apply_calibration(settings, state)
     refuse_outputs_in_library(settings)
-    with instance_lock(lock_path_for(settings.state_db)):
-        return _run_locked(
-            settings,
-            tools,
-            state,
-            reporter,
-            pipeline,
-            deadline,
-            only,
-            now,
-            current_log,
-            include_unresolved,
-            acknowledged,
+    with instance_lock(lock_path_for(settings.state_db), held=lock_held):
+        try:
+            summary = _run_locked(
+                settings,
+                tools,
+                state,
+                reporter,
+                pipeline,
+                deadline,
+                only,
+                now,
+                current_log,
+                include_unresolved,
+                acknowledged,
+            )
+        except KeyboardInterrupt:
+            state.record_last_run("interrupted")
+            raise
+        state.record_last_run(
+            f"{summary.outcome}; completed {summary.completed}, saved {gib(summary.bytes_saved)}"
         )
+        return summary
 
 
 def _run_locked(

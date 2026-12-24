@@ -984,3 +984,56 @@ def test_a_remembered_density_is_judged_by_the_current_threshold(tmp_path: Path)
     (row,) = _csv_rows(result.csv_path)
     assert again.calls == []
     assert row["english_subtitle"] == "none"
+
+
+# --- a stop time during the survey ----------------------------------------------------------------
+
+
+def test_a_stop_before_probing_changes_nothing_and_flags_nothing(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _touch(settings.library_root / "Film.mkv")
+    probed: list[Path] = []
+
+    def rule(p: Path) -> MediaInfo:
+        probed.append(p)
+        return _with(p, _sub(2))
+
+    with State.open(settings.state_db) as state:
+        with pytest.raises(survey_module.SurveyStopped):
+            run_survey(
+                settings,
+                FAKE_TOOLS,
+                state,
+                RecordingReporter(),
+                probe_fn=_fake_probe({"Film.mkv": rule}),
+                hash_fn=lambda _p: None,
+                density_fn=FakeDensity(),
+                stop=lambda: True,
+            )
+        assert probed == []
+        assert state.records() == []
+
+
+def test_a_stop_before_a_track_is_measured_measures_nothing(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    film = _touch(settings.library_root / "Signs Only.mkv")
+    probed: list[Path] = []
+
+    def rule(p: Path) -> MediaInfo:
+        probed.append(p)
+        return _with(p, _sub(3, forced=True))
+
+    density = FakeDensity({3: 400.0})
+    with State.open(settings.state_db) as state, pytest.raises(survey_module.SurveyStopped):
+        run_survey(
+            settings,
+            FAKE_TOOLS,
+            state,
+            RecordingReporter(),
+            probe_fn=_fake_probe({"Signs Only.mkv": rule}),
+            hash_fn=lambda _p: None,
+            density_fn=density,
+            stop=lambda: bool(probed),  # the time comes once the film has been probed
+        )
+    assert probed == [film]
+    assert density.calls == []

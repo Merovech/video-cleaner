@@ -24,7 +24,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol
+from typing import ParamSpec, Protocol, TypeVar
 
 from video_cleaner.atomicio import write_csv_atomic
 from video_cleaner.config import Settings
@@ -46,6 +46,9 @@ from video_cleaner.subtitles.resolve import MULTI_PART_PREFIX
 from video_cleaner.tools import ToolNotFound, Tools
 
 _log = logging.getLogger("video_cleaner.survey")
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
 
 VIDEO_EXTENSIONS = frozenset({".mkv", ".mp4", ".avi", ".m4v", ".ts", ".wmv", ".mov"})
 PARTIAL_SUFFIX = ".part"
@@ -107,6 +110,10 @@ class DensityFn(Protocol):
 
 
 DEFAULT_DENSITY_FN: DensityFn = measure_cue_density
+
+
+class SurveyStopped(Exception):
+    """The survey was asked to stop before it was finished; surveying again is always safe."""
 
 
 class SurveyError(Exception):
@@ -203,6 +210,17 @@ def _safe_hash(path: Path, hash_fn: HashFn) -> str | None:
         return None
 
 
+def _unless_stopped(step: Callable[_P, _T], stop: Callable[[], bool]) -> Callable[_P, _T]:
+    """*step*, raising `SurveyStopped` instead of starting once *stop* says so."""
+
+    def checked(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        if stop():
+            raise SurveyStopped("the survey was stopped before it was finished")
+        return step(*args, **kwargs)
+
+    return checked
+
+
 def _probe_all(
     paths: Sequence[Path],
     tools: Tools,
@@ -231,8 +249,8 @@ def _probe_all(
                 infos[path], hashes[path] = future.result()
             except ProbeError as exc:
                 failures[path] = exc.reason
-            except ToolNotFound:
-                raise  # a missing ffprobe is a setup problem, not a bad file
+            except (ToolNotFound, SurveyStopped):
+                raise  # a setup problem and a requested stop say nothing about this file
             except Exception as exc:  # one bad file must never stop the survey
                 failures[path] = f"{type(exc).__name__}: {exc}"
             if path in failures:
@@ -641,6 +659,7 @@ def run_survey(
     probe_fn: ProbeFn = probe,
     hash_fn: HashFn = movie_hash,
     density_fn: DensityFn = DEFAULT_DENSITY_FN,
+    stop: Callable[[], bool] = lambda: False,
 ) -> SurveyResult:
     """Probe every video file under *root* (default ``settings.library_root``), read-only.
 
@@ -657,6 +676,9 @@ def run_survey(
     module docstring); only forced English text tracks are measured, with *density_fn*, here
     and nowhere else. A multi-part group's record is the first part's. `ToolNotFound` from
     *density_fn* aborts the survey like one from the probe.
+
+    *stop* is asked before every probe and every density measurement (the slow steps); once it
+    says yes the survey ends with `SurveyStopped`, in the same state as after Ctrl+C.
     """
     if workers < 1:
         raise ValueError(f"workers must be at least 1, got {workers}")
@@ -667,6 +689,8 @@ def run_survey(
     reporter.stage("survey")
     paths = discover_files(root)
     _log.info("survey of %s: %d video files", root, len(paths))
+    probe_fn = _unless_stopped(probe_fn, stop)
+    density_fn = _unless_stopped(density_fn, stop)
     infos, failures, hashes = _probe_all(paths, tools, reporter, workers, probe_fn, hash_fn)
 
     def classify(info: MediaInfo) -> _Subtitles:

@@ -1167,3 +1167,20 @@ def test_a_reset_time_is_shown_in_utc() -> None:
     assert job_module._format_reset(datetime(2030, 1, 2, 1, 30, tzinfo=plus_two)) == (
         "2030-01-01 23:30 UTC"
     )
+
+
+# --- what a job would work on ------------------------------------------------------------------
+
+
+def test_open_lookups_leaves_out_delivered_and_out_of_scope_files(tmp_path: Path) -> None:
+    library = tmp_path / "library"
+    films = [library / "a" / "A.avi", library / "b" / "B.avi", library / "b" / "C.avi"]
+    with State.open(tmp_path / "s.db") as state:
+        for film in films:
+            state.upsert_file(
+                make_info(film, 1000), decision="encode", reasons=("x",), est_saving_bytes=1
+            )
+            state.ensure_wanted(film, 1000, MTIME, english_audio=True)
+        state.set_status(films[2], Status.COMPLETED)
+        assert job_module.open_lookups(state) == 2
+        assert job_module.open_lookups(state, library / "b") == 1

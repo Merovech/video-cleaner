@@ -54,6 +54,11 @@ _STYLES = {
 FILE_ONLY = "file_only"
 
 
+def gib(n: int) -> str:
+    """*n* bytes as ``"12.3 GiB"``."""
+    return f"{n / 1024**3:.1f} GiB"
+
+
 def tag(level: Level) -> str:
     """``"[ OK ]"``, ``"[INFO]"``, ``"[WARN]"``, ``"[FAIL]"`` or ``"[VERB]"`` (uncoloured)."""
     return f"[{_TAGS[level]}]"

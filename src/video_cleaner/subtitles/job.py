@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -80,6 +80,7 @@ __all__ = [
     "JobSummary",
     "held_back_line",
     "is_failure",
+    "open_lookups",
     "persist_subtitle",
     "retry_subtitle",
     "run_resolve_job",
@@ -125,6 +126,12 @@ class JobSummary:
     deferred_quota: int
     skipped: int
     stopped_reason: str
+
+    def describe(self) -> str:
+        return (
+            f"Subtitles: found {self.resolved_found}, unavailable {self.unavailable}, "
+            f"deferred {self.deferred_quota} (allowance), skipped {self.skipped}"
+        )
 
 
 def is_failure(reason: str) -> bool:
@@ -185,6 +192,30 @@ def held_back_line(state: State) -> str:
         return ""
     parts = ", ".join(f"{n} {why}" for why, n in tally.items())
     return f"Wanted subtitles not looked up: {parts}; {PLAN_RETRY_HINT}"
+
+
+def _in_scope(only: Path | None, *paths: Path) -> bool:
+    return only is None or any(name_under(p, only) for p in paths)
+
+
+def _wanted_rows(
+    state: State, only: Path | None
+) -> Iterator[tuple[FileRecord | None, SubtitleRecord, str]]:
+    """Every wanted row in scope with its live file record and why a job skips it ("" if it
+    does not), in queue order."""
+    live = {record_key(r): r for r in state.records()}
+    for sub in state.wanted_subtitles():
+        rec = live.get(record_key(sub))
+        if rec is None:
+            if _in_scope(only, sub.path):
+                yield None, sub, "no live file record"
+        elif _in_scope(only, rec.path, *rec.parts):
+            yield rec, sub, held_back_reason(rec)
+
+
+def open_lookups(state: State, only: Path | None = None) -> int:
+    """How many files a job over *only* would look up now."""
+    return sum(1 for _rec, _sub, why in _wanted_rows(state, only) if not why)
 
 
 def _record_for(records: list[FileRecord], path: Path) -> FileRecord | None:
@@ -345,7 +376,11 @@ class _Job:
         stale = 0
         for sub in self.state.subtitles_with_status(SubtitleStatus.FOUND):
             rec = live.get(record_key(sub))
-            if rec is None or held_back_reason(rec) or not self._in_scope(rec.path, *rec.parts):
+            if (
+                rec is None
+                or held_back_reason(rec)
+                or not _in_scope(self.only, rec.path, *rec.parts)
+            ):
                 continue
             try:
                 check_cached_subtitle(sub, self.settings)
@@ -360,22 +395,9 @@ class _Job:
 
     # -- selection --------------------------------------------------------------------------
 
-    def _in_scope(self, *paths: Path) -> bool:
-        return self.only is None or any(name_under(p, self.only) for p in paths)
-
-    @staticmethod
-    def _unsuitable(rec: FileRecord | None) -> str:
-        """Why a wanted row is not worked on ("" if it is)."""
-        return "no live file record" if rec is None else held_back_reason(rec)
-
     def _select(self) -> list[tuple[FileRecord, SubtitleRecord]]:
-        live = {record_key(r): r for r in self.state.records()}
         queue: list[tuple[FileRecord, SubtitleRecord]] = []
-        for sub in self.state.wanted_subtitles():
-            rec = live.get(record_key(sub))
-            if not self._in_scope(*((sub.path,) if rec is None else (rec.path, *rec.parts))):
-                continue
-            why = self._unsuitable(rec)
+        for rec, sub, why in _wanted_rows(self.state, self.only):
             if rec is None or why:
                 self.skipped += 1
                 _log.info("skipping the wanted subtitle of %s: %s", _printable(sub.path.name), why)

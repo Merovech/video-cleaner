@@ -834,3 +834,42 @@ def test_unwritable_clips_folder_is_a_calibration_error(tmp_path: Path) -> None:
             run_calibration(
                 settings, TOOLS, state, NullReporter(), samples=1, engine=FakeEngine().engine()
             )
+
+
+# --- shared with `start` ---------------------------------------------------------------------
+
+
+def test_a_caller_that_holds_the_lock_can_calibrate(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    with State.open(settings.state_db) as state:
+        _populate(settings, state)
+        with instance_lock(lock_path_for(settings.state_db)):
+            rows = run_calibration(
+                settings,
+                TOOLS,
+                state,
+                NullReporter(),
+                samples=1,
+                engine=FakeEngine().engine(),
+                lock_held=True,
+            )
+    assert len(rows) == len(CALIBRATION_CRFS)
+
+
+@pytest.mark.parametrize(
+    ("vmaf_target", "crf_max", "problem"),
+    [
+        (95.0, 24, ""),
+        (10.0, 24, "--vmaf-target must be between"),
+        (100.5, 24, "--vmaf-target must be between"),
+        (91.0, 24, "below guard_mean_floor"),
+        (95.0, 5, "--crf-max must be between"),
+        (95.0, 52, "--crf-max must be between"),
+    ],
+)
+def test_values_that_cannot_be_approved(
+    tmp_path: Path, vmaf_target: float, crf_max: int, problem: str
+) -> None:
+    settings = dataclasses.replace(_settings(tmp_path), guard_mean_floor=92.0)
+    found = calibrate_mod.approval_problem(settings, vmaf_target, crf_max)
+    assert problem in found if problem else found == ""

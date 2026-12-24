@@ -89,12 +89,16 @@ def _read_pid(fd: int) -> int | None:
 
 
 @contextmanager
-def instance_lock(path: Path) -> Iterator[None]:
+def instance_lock(path: Path, *, held: bool = False) -> Iterator[None]:
     """Hold the exclusive lock on *path* for the duration of the block.
 
     Raises `AlreadyRunning` (with the holder's PID when readable) if another handle holds it,
-    without touching the holder's PID.
+    without touching the holder's PID. *held*: the caller holds the lock already (`start` keeps
+    it from the survey to the end of the queue), so nothing is taken here.
     """
+    if held:
+        yield
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:

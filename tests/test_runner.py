@@ -3451,3 +3451,54 @@ def test_the_stale_subtitle_warning_shows_a_hostile_file_name_only_escaped(
     text = " ".join(r.getMessage() for r in caplog.records)
     assert "\u202e" not in text and "\u200b" not in text
     assert "evil" in text
+
+
+# --- for a caller that holds the lock, and the record of how the last run ended -----------------
+
+
+def test_a_caller_that_holds_the_lock_can_run_the_queue(settings: Settings, state: State) -> None:
+    src = _source(settings, "a.avi")
+    _plan(state, src)
+    _ack(state)
+    with instance_lock(lock_path_for(settings.state_db)):
+        summary = run_queue(
+            settings,
+            TOOLS,
+            state,
+            RecordingReporter(),
+            deadline=None,
+            now=Clock(),
+            pipeline=Fakes().pipeline(),
+            lock_held=True,
+        )
+    assert summary.completed == 1
+
+
+@pytest.mark.parametrize(
+    ("changes", "text"),
+    [
+        ({}, "queue finished"),
+        ({"stopped_by_deadline": True}, "stop time reached"),
+        ({"stop_reason": "scratch full"}, "scratch full"),
+    ],
+)
+def test_the_outcome_of_a_run_in_words(changes: dict[str, Any], text: str) -> None:
+    assert _summary(**changes).outcome == text
+
+
+def test_how_a_run_ended_is_recorded(settings: Settings, state: State) -> None:
+    assert state.last_run() is None
+    _plan(state, _source(settings, "a.avi"))
+    _run(settings, state, Fakes())
+    last = state.last_run()
+    assert last is not None and last.endswith("queue finished; completed 1, saved 0.0 GiB")
+
+
+def test_an_interrupted_run_is_recorded(settings: Settings, state: State) -> None:
+    _plan(state, _source(settings, "a.avi"))
+    fakes = Fakes()
+    fakes.fail["encode_full"] = lambda _p: KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        _run(settings, state, fakes)
+    last = state.last_run()
+    assert last is not None and last.endswith("interrupted")

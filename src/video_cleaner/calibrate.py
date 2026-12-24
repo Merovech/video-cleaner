@@ -30,6 +30,7 @@ from video_cleaner.decide import Action
 from video_cleaner.encode import (
     SAMPLE_WINDOW_COUNT,
     SAMPLE_WINDOW_S,
+    X265_CRF_MAX,
     EncodeError,
     WindowEncode,
     encode_windows,
@@ -336,6 +337,7 @@ def run_calibration(
     samples: int,
     engine: CalibrationEngine,
     stamp: Callable[[], str] = lambda: f"{datetime.now():%Y%m%d-%H%M%S}",
+    lock_held: bool = False,
 ) -> list[CalibrationRow]:
     """Sweep `CALIBRATION_CRFS` over `select_samples` and write the table and the clips.
 
@@ -350,11 +352,30 @@ def run_calibration(
     is recorded in *state* (`State.record_calibration_sweep`, no event): `calibrate --approve`
     requires one. Work files go to
     ``<scratch>/.video-cleaner/calibration`` (the tool-owned scratch folder) and are removed
-    after each sample; nothing is stored in *state*.
+    after each sample; nothing is stored in *state*. *lock_held*: the caller holds the
+    single-instance lock already.
     """
     refuse_outputs_in_library(settings)
-    with instance_lock(lock_path_for(settings.state_db)):
+    with instance_lock(lock_path_for(settings.state_db), held=lock_held):
         return _calibrate_locked(settings, tools, state, reporter, samples, engine, stamp())
+
+
+def approval_problem(settings: Settings, vmaf_target: float, crf_max: int) -> str:
+    """Why these values cannot be approved with *settings* ("" when they can)."""
+    low, high = VMAF_TARGET_RANGE
+    if not low <= vmaf_target <= high:
+        return f"--vmaf-target must be between {low:g} and {high:g}, got {vmaf_target}"
+    if vmaf_target < settings.guard_mean_floor:
+        return (
+            f"--vmaf-target {vmaf_target:g} is below guard_mean_floor "
+            f"{settings.guard_mean_floor:g}: the quality guard would reject every encode"
+        )
+    if not settings.crf_min <= crf_max <= X265_CRF_MAX:
+        return (
+            f"--crf-max must be between crf_min ({settings.crf_min}) and "
+            f"{X265_CRF_MAX}, got {crf_max}"
+        )
+    return ""
 
 
 def _calibrate_locked(
