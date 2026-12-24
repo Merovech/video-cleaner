@@ -578,11 +578,11 @@ FRAME_TIMES = [0.083, 0.125, 0.167]
 
 
 def _verify_times(got: Any, starts: tuple[float | None, ...] = (0.0, 0.01)) -> VerifyResult:
-    def with_starts(info: MediaInfo, values: tuple[float | None, ...]) -> MediaInfo:
-        audio = zip(info.audio, values, strict=True)
-        return dataclasses.replace(
-            info, audio=tuple(dataclasses.replace(a, start_s=v) for a, v in audio)
-        )
+    out = _info(OUTPUT, size=GIB, codec="hevc", pix_fmt="yuv420p10le")
+
+    def starts_fn(tools: Tools, path: Path, count: int, reporter: Reporter) -> Any:
+        assert count == len(out.audio) == 2
+        return {OUTPUT: starts, ORIGINAL.path: (0.0, 0.01)}[path]
 
     def times_fn(tools: Tools, path: Path, reporter: Reporter, *, label: str) -> list[float]:
         assert path == OUTPUT
@@ -590,9 +590,8 @@ def _verify_times(got: Any, starts: tuple[float | None, ...] = (0.0, 0.01)) -> V
             raise got
         return list(got)
 
-    out = with_starts(_info(OUTPUT, size=GIB, codec="hevc", pix_fmt="yuv420p10le"), starts)
-    timing = Timing(FRAME_TIMES, with_starts(ORIGINAL, (0.0, 0.01)))
-    return _verify(out, timing=timing, times_fn=times_fn)
+    timing = Timing(FRAME_TIMES, ORIGINAL)
+    return _verify(out, timing=timing, times_fn=times_fn, starts_fn=starts_fn)
 
 
 def test_verify_accepts_every_frame_at_its_time() -> None:

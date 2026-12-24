@@ -14,7 +14,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from video_cleaner.frametimes import NoFrameTimes, read_frame_times
+from video_cleaner.frametimes import NoFrameTimes, read_audio_starts, read_frame_times
 from video_cleaner.probe import MediaInfo, ProbeError, SubtitleStream, probe
 from video_cleaner.progress import Reporter
 from video_cleaner.tools import ToolFailed, Tools, run_tool
@@ -35,6 +35,7 @@ ProbeFn = Callable[[Path, Tools, Reporter], MediaInfo]
 # Returns the decode errors as text; "" means the file decoded cleanly.
 DecodeFn = Callable[[Tools, Path, Reporter], str]
 TimesFn = Callable[..., Sequence[float]]  # `read_frame_times`
+StartsFn = Callable[[Tools, Path, int, Reporter], Sequence[float | None]]  # `read_audio_starts`
 
 
 @dataclass(frozen=True)
@@ -154,6 +155,7 @@ def _timing_problems(
     timing: Timing,
     reporter: Reporter,
     times_fn: TimesFn,
+    starts_fn: StartsFn,
 ) -> list[str]:
     """Every video frame must be there, at its time, and the sound must start when it did."""
     try:
@@ -172,13 +174,16 @@ def _timing_problems(
                     f"{belongs_at:.3f} s expected"
                 )
                 break
-    for number, (new, old) in enumerate(zip(out.audio, timing.source.audio, strict=False), 1):
-        if new.start_s is None or old.start_s is None:
-            continue
-        if abs(new.start_s - old.start_s) > _AUDIO_TOLERANCE_S:
+    count = len(out.audio)
+    try:
+        new_starts = starts_fn(tools, output, count, reporter)
+        old_starts = starts_fn(tools, timing.source.path, count, reporter)
+    except ToolFailed as exc:
+        return [*problems, f"the start of the sound cannot be read: {exc}"]
+    for number, (new, old) in enumerate(zip(new_starts, old_starts, strict=True), start=1):
+        if new is not None and old is not None and abs(new - old) > _AUDIO_TOLERANCE_S:
             problems.append(
-                f"audio stream {number} starts at {new.start_s:.3f} s in the output, "
-                f"{old.start_s:.3f} s expected"
+                f"audio stream {number} starts at {new:.3f} s in the output, {old:.3f} s expected"
             )
     return problems
 
@@ -199,6 +204,7 @@ def verify_output(
     expected_subtitle_title: str | None = None,
     timing: Timing | None = None,
     times_fn: TimesFn = read_frame_times,
+    starts_fn: StartsFn = read_audio_starts,
 ) -> VerifyResult:
     """Check *output* against *original*; see the module docstring for the checks.
 
@@ -237,7 +243,7 @@ def verify_output(
         if out.video.pix_fmt not in TEN_BIT_PIX_FMTS:
             problems.append(f"encoded video has pixel format {out.video.pix_fmt}, expected 10-bit")
     if not problems and timing is not None:
-        problems.extend(_timing_problems(tools, out, output, timing, reporter, times_fn))
+        problems.extend(_timing_problems(tools, out, output, timing, reporter, times_fn, starts_fn))
     if not problems:
         errors = decode_fn(tools, output, reporter)
         if errors:

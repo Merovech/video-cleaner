@@ -85,8 +85,6 @@ class AudioStream:
     title: str
     # ffprobe's channel layout name ("5.1(side)", "stereo"); "" when ffprobe did not report one.
     channel_layout: str = ""
-    # When the stream starts, in seconds; None when ffprobe did not report it.
-    start_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -257,7 +255,6 @@ def _audio_stream(stream: Mapping[str, Any]) -> AudioStream:
         language=_tag(stream, "language") or UNDETERMINED_LANGUAGE,
         title=_tag(stream, "title"),
         channel_layout=str(stream.get("channel_layout") or ""),
-        start_s=_seconds_or_none(stream.get("start_time")),
     )
 
 

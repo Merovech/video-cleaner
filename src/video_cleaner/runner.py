@@ -76,6 +76,7 @@ from video_cleaner.multipart import find_part_groups
 from video_cleaner.mux import NewVideo, SubtitleInput, build_mux_cmd
 from video_cleaner.paths import (
     OutputInLibrary,
+    is_link_like,
     is_under,
     name_key,
     name_under,
@@ -139,6 +140,7 @@ STALE_NOTE = "source changed"
 SUBTITLE_STALE_NOTE = "subtitle cache missing or changed"
 # A file that was stopped before anything of it was encoded.
 NOTHING_YET = "nothing encoded yet"
+_ENCODED = re.compile(r"\d+% encoded")
 # A file that fails this many runs (tool failure, I/O error) is flagged instead of retried.
 MAX_ATTEMPTS = 3
 MANIFEST_NAME = "manifest.csv"
@@ -241,6 +243,8 @@ GUARD_WINDOW_COUNT = 4
 GUARD_WINDOW_S = 20.0
 # A window at a point where the encode was carried on starts this much before it.
 _JOINT_LEAD_S = 1.0
+# Two encodes of the same window differ by less than this; a wrong picture costs far more.
+_JOINT_TOLERANCE = 1.0
 
 
 def guard_window_scores(
@@ -286,6 +290,33 @@ def guard_window_scores(
     return scores
 
 
+def straight_window_scores(
+    tools: Tools,
+    source: MediaInfo,
+    crf: int,
+    settings: Settings,
+    workdir: Path,
+    reporter: Reporter,
+    spans: Sequence[tuple[float, float]],
+) -> Sequence[float]:
+    """VMAF of each of *spans* of *source*, encoded for itself at *crf*: what an encode that was
+    never stopped looks like there."""
+    windows = [encode.Window(start, length, source_bytes=0) for start, length in spans]
+    made = encode.encode_windows(tools, settings, source.path, crf, windows, workdir, reporter)
+    return [
+        quality.vmaf_mean(
+            tools,
+            window.encoded,
+            source.path,
+            workdir,
+            reporter,
+            reference_start_s=window.start_s,
+            reference_length_s=window.length_s,
+        )
+        for window in made
+    ]
+
+
 @dataclass
 class Pipeline:
     """The stages `run_queue` calls; tests replace them with fakes.
@@ -307,6 +338,7 @@ class Pipeline:
         [Tools, Sequence[Path], NewVideo | None, Path, Reporter, SubtitleInput | None], None
     ] = mux
     window_scores: Callable[..., Sequence[float]] = guard_window_scores
+    straight_scores: Callable[..., Sequence[float]] = straight_window_scores
     verify: Callable[..., VerifyResult] = verify_output
     probe: Callable[[Path, Tools, Reporter], MediaInfo] = probe
     prefetcher: Callable[[ScratchManager, Reporter], Prefetcher] = Prefetcher
@@ -400,8 +432,14 @@ class _Outcome:
     status: Status
     note: str
     bytes_saved: int = 0
-    # A RETRY the file itself caused (not a stop condition such as a full scratch).
+    # A failure the file itself caused (not a stop condition such as a full scratch).
     attempt: bool = False
+    # A RETRY that carries on with the encoded pieces when its turn comes, as a PAUSED does.
+    keep: bool = False
+
+    @property
+    def keeps_pieces(self) -> bool:
+        return self.keep or self.status is Status.PAUSED
 
 
 @dataclass
@@ -454,9 +492,12 @@ def _work_folder(settings: Settings, rec: FileRecord) -> Path:
 
 
 def _clear_work_folder(folder: Path, keep_pieces: bool) -> None:
-    """Remove *folder*, or everything in it but the pieces. Missing is fine."""
+    """Remove *folder*, or everything in it but the pieces. Missing is fine; what a link in its
+    place leads to is not ours, and stays (OSError)."""
     if not folder.is_dir():
         return
+    if is_link_like(folder):
+        raise OSError(f"{folder} is a link")
     if not keep_pieces:
         shutil.rmtree(folder)
         return
@@ -486,6 +527,12 @@ def _starts_over(why: str) -> _Outcome:
 
 def _encoded_so_far(share: float) -> str:
     return f"{int(share * 100)}% encoded"
+
+
+def _encoded_before(rec: FileRecord) -> str:
+    """What *rec*, as it was when its turn came, says of its encode ("40% encoded"), or ""."""
+    found = _ENCODED.match(rec.note)
+    return found[0] if found else ""
 
 
 class _HeldCtrlC:
@@ -834,16 +881,23 @@ class _Runner:
 
     # -- status ---------------------------------------------------------------------------
 
-    def _set(self, rec: FileRecord, status: Status, note: str = "") -> None:
-        """Advance *rec*; raises `StaleRecord` if it is no longer the live record."""
-        self.state.set_status(rec.path, status, _clean(note), size=rec.size, mtime=rec.mtime)
+    def _set(self, rec: FileRecord, status: Status) -> None:
+        """Advance *rec*; raises `StaleRecord` if it is no longer the live record. The note keeps
+        how far the encode was before, so that after a crash it shows whether it got further."""
+        note = _encoded_before(rec)
+        self.state.set_status(rec.path, status, note, size=rec.size, mtime=rec.mtime)
         self.reporter.stage(f"{status.value}: {rec.path.name}")
 
+    @staticmethod
+    def _final(rec: FileRecord, outcome: _Outcome) -> _Outcome:
+        """*outcome*, or FLAGGED if it is one failure too many."""
+        if not outcome.attempt or rec.attempts + 1 < MAX_ATTEMPTS:
+            return outcome
+        note = f"failed {MAX_ATTEMPTS} times; last: {outcome.note}"
+        return _Outcome(Status.FLAGGED, note, attempt=True)
+
     def _finish(self, rec: FileRecord, outcome: _Outcome) -> None:
-        if outcome.attempt and rec.attempts + 1 >= MAX_ATTEMPTS:
-            outcome = _Outcome(
-                Status.FLAGGED, f"failed {MAX_ATTEMPTS} times; last: {outcome.note}", attempt=True
-            )
+        outcome = self._final(rec, outcome)
         try:
             self.state.set_status(
                 rec.path,
@@ -875,7 +929,12 @@ class _Runner:
         return os.path.isdir(self.settings.library_root)
 
     def _reserve(self, size: int, path: Path, work: _Work) -> None:
-        if not self.scratch.reserve(size, path):
+        reserved = self.scratch.reserve(size, path)
+        if not reserved and self.prefetched is not None:
+            _log.info("scratch is full: the copy of the next file is given up for now")
+            self.drop_prefetch()
+            reserved = self.scratch.reserve(size, path)
+        if not reserved:
             raise ScratchFull(
                 f"no room in scratch for {path.name} ({size} bytes, cap "
                 f"{self.settings.scratch_cap_bytes} bytes)"
@@ -921,8 +980,8 @@ class _Runner:
 
     def drop_prefetch(self, timeout: float | None = None) -> None:
         if self.prefetched is not None:
+            self.prefetcher.cancel(timeout)  # (a stop can end the wait: then it is still ours)
             self.prefetched = None
-            self.prefetcher.cancel(timeout)
 
     def _unreserve(self, path: Path, work: _Work, *, remove: bool) -> None:
         """Give back the reservation of *path*, and the file or folder too with *remove*."""
@@ -948,11 +1007,12 @@ class _Runner:
         """Remove everything a killed run left in the tool scratch folder (and nothing else).
 
         Copies (partial or whole: a kept copy is never reused), work folders and calibration
-        work all go; only the pieces of paused files stay. A folder without the tool's marker is
-        never swept.
+        work all go; only the pieces of files that can be carried on with stay. A folder without
+        the tool's marker is never swept.
         """
-        paused = {
-            _work_folder(self.settings, rec).name for rec in self.state.records(Status.PAUSED)
+        unfinished = {
+            _work_folder(self.settings, rec).name
+            for rec in self.state.records(Status.PAUSED, Status.RETRY)
         }
         root = self.scratch_root
         if not is_tool_scratch(root):  # pragma: no cover - prepare_tool_scratch marks it
@@ -961,7 +1021,7 @@ class _Runner:
         for entry in os.scandir(root):
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    if entry.name in paused:
+                    if entry.name in unfinished:
                         _clear_work_folder(Path(entry.path), keep_pieces=True)
                     elif _WORK_NAME.fullmatch(entry.name):
                         shutil.rmtree(entry.path)
@@ -1288,12 +1348,12 @@ class _Runner:
         saved, why = pieces.load(folder, key)
         if saved is not None:
             return saved
-        if not why and rec.status is Status.PAUSED and not rec.note.startswith(NOTHING_YET):
+        if not why and _encoded_before(rec):
             why = "what was encoded is gone"
         if why:
             report_done(_log, rep, f"{rec.path.name}: the encode starts over: {why}", Level.WARN)
         folder.mkdir(parents=True, exist_ok=True)
-        pieces.remove_pieces(folder)
+        pieces.forget(folder)
         search = pipe.search_crf(job.info, tools, s, job.work.workdir, rep)
         saved = Checkpoint(key, search.crf, search.projected_saving, job.info.duration_s)
         pieces.save(folder, saved)
@@ -1335,6 +1395,30 @@ class _Runner:
         pipe.encode_full(job.info, tools, s, saved.crf, encoded, rep)
         return Encoded(NewVideo((encoded,), delay_ms=round(line.delay_s * 1000)), (), ())
 
+    def _worse_where_resumed(
+        self, source: MediaInfo, made: Encoded, crf: int, output: Path, workdir: Path
+    ) -> str:
+        """What is wrong with the picture where the encode was carried on, or "".
+
+        A window under the floor is compared with the same window encoded without a stop: a hard
+        scene is under it either way, and then the film is not at fault."""
+        s, pipe, tools, rep = self.settings, self.pipeline, self.tools, self.reporter
+        spans = _joint_spans(made.resumed_at_s, source.duration_s)
+        if not spans:
+            return ""
+        scores = pipe.window_scores(tools, source, output, s, workdir, rep, spans)
+        low = [(v, span) for v, span in zip(scores, spans, strict=True) if v < s.guard_worst_floor]
+        if not low:
+            return ""
+        straight = pipe.straight_scores(
+            tools, source, crf, s, workdir, rep, [span for _, span in low]
+        )
+        for (score, (start, _)), usual in zip(low, straight, strict=True):
+            _log.info("window at %.0f s: VMAF %.2f, without a stop %.2f", start, score, usual)
+            if score < usual - _JOINT_TOLERANCE:
+                return f"VMAF {score:.2f} at {start:.0f} s, but {usual:.2f} without a stop"
+        return ""
+
     def _encode_and_deliver(self, job: _FileJob) -> _Outcome:
         s, tools, rep, pipe = self.settings, self.tools, self.reporter, self.pipeline
         rec, work = job.rec, job.work
@@ -1358,12 +1442,9 @@ class _Runner:
         pipe.mux(tools, [line.source.path], made.video, output, rep, job.subtitle)
 
         self._set(rec, Status.VERIFYING)
-        if made.resumed_at_s:
-            spans = _joint_spans(made.resumed_at_s, line.source.duration_s)
-            scores = pipe.window_scores(tools, line.source, output, s, work.workdir, rep, spans)
-            joints = quality.evaluate_guard(scores, s.guard_worst_floor, s.guard_worst_floor)
-            if not joints.ok:
-                return _starts_over(f"quality where it was carried on: {joints.reason}")
+        worse = self._worse_where_resumed(line.source, made, saved.crf, output, work.workdir)
+        if worse:
+            return _starts_over(f"quality where it was carried on: {worse}")
         scores = pipe.window_scores(tools, line.source, output, s, work.workdir, rep)
         guard = quality.evaluate_guard(scores, s.guard_mean_floor, s.guard_worst_floor)
         if not guard.ok:
@@ -1467,17 +1548,28 @@ class _Runner:
             return self._remux_and_deliver(job)
         return self._encode_and_deliver(job)
 
-    def _put_off(self, rec: FileRecord, work: _Work, why: str) -> _Outcome:
-        """The outcome for a file that is not finished, through no fault of its own: PAUSED if
-        there is something to carry on from."""
+    def _put_off(self, work: _Work, why: str, *, attempt: bool = False) -> _Outcome:
+        """The outcome for a file that is not finished: PAUSED if there is something to carry on
+        from. *attempt*: it is the file's own failure."""
         share = pieces.saved_share(work.pieces)
         if share:
-            return _Outcome(Status.PAUSED, f"{_encoded_so_far(share)}, {why}")
-        return _Outcome(Status.RETRY, why)
+            note = f"{_encoded_so_far(share)}, {why}"
+            return _Outcome(Status.PAUSED, note, attempt=attempt)
+        return _Outcome(Status.RETRY, why, attempt=attempt)
+
+    def _no_room(self, rec: FileRecord, work: _Work, why: str) -> _Outcome:
+        """The outcome for a file that scratch is too full for."""
+        outcome = self._put_off(work, why)
+        so_far = _encoded_before(rec)
+        if so_far and outcome.note.startswith(so_far):
+            # It got no further than the last time. That can go on for ever, so the others come
+            # first now; what is encoded stays.
+            return dataclasses.replace(outcome, status=Status.RETRY, keep=True)
+        return outcome
 
     def _stopped(self, rec: FileRecord, work: _Work) -> _Outcome:
         """The outcome for the file that a stop (the stop time, Ctrl+C) came in the middle of."""
-        outcome = self._put_off(rec, work, f"stopped {self.now():%Y-%m-%d %H:%M}")
+        outcome = self._put_off(work, f"stopped {self.now():%Y-%m-%d %H:%M}")
         if outcome.status is Status.PAUSED:
             return outcome
         if not (rec.status is Status.PAUSED and rec.note.startswith(NOTHING_YET)):
@@ -1486,7 +1578,15 @@ class _Runner:
         # with, would keep all others waiting for ever.
         _log.warning("%s: stopped twice with nothing to carry on from", rec.path)
         why = "stopped twice before it was finished; the other files come first now"
-        return _Outcome(Status.RETRY, why)
+        return _Outcome(Status.RETRY, why, keep=True)  # (the CRF)
+
+    def _tool_failed(self, rec: FileRecord, work: _Work, why: str) -> _Outcome:
+        """The outcome for a file that a tool failed on: the encode is carried on with once, as
+        the disk or the memory may have been full. After that it starts over, as the pieces may
+        be what the tool cannot cope with."""
+        if rec.attempts:
+            return _Outcome(Status.RETRY, why, attempt=True)
+        return self._put_off(work, why, attempt=True)
 
     def process(self, rec: FileRecord) -> str:
         """Handle one record; returns a stop reason, or "" to carry on with the next file.
@@ -1503,14 +1603,15 @@ class _Runner:
             name_key(p) for p in sources
         }:
             self.drop_prefetch()
-        if rec.status is Status.PAUSED:
+        if rec.status is Status.PAUSED or _encoded_before(rec):
             report_done(_log, self.reporter, f"Resuming: {rec.path.name} ({rec.note})")
+        work = _Work(_work_folder(self.settings, rec))
         try:
             target = self._precheck(rec)
         except _Refused as exc:
+            self._release(work)
             self._finish(rec, _Outcome(Status.FLAGGED, str(exc)))
             return ""
-        work = _Work(_work_folder(self.settings, rec))
         outcome: _Outcome | None = None
         stop = ""
         try:
@@ -1524,44 +1625,46 @@ class _Runner:
             outcome = _Outcome(Status.STALE, STALE_NOTE)
         except StaleRecord as exc:
             _log.warning("%s; result discarded", exc)
+            outcome = _Outcome(Status.STALE, STALE_NOTE)  # (nothing is written to the record)
             return ""
         except _SubtitleStale:
-            outcome = self._put_off(rec, work, SUBTITLE_STALE_NOTE)
+            outcome = self._put_off(work, SUBTITLE_STALE_NOTE)
         except _Refused as exc:
             outcome = _Outcome(Status.FLAGGED, str(exc))
         except ScratchFull as exc:
-            outcome = self._put_off(rec, work, f"scratch full: {exc}")
+            outcome = self._no_room(rec, work, f"scratch full: {exc}")
             stop = STOP_SCRATCH_FULL
         except _ManifestTrouble as exc:
-            outcome = self._put_off(rec, work, str(exc))
+            outcome = self._put_off(work, str(exc))
             stop = str(exc)
         except ToolNotFound as exc:
-            outcome = self._put_off(rec, work, str(exc))
+            outcome = self._put_off(work, str(exc))
             stop = f"tool not found: {exc.name}"
         except ToolOutputError as exc:
-            outcome = _Outcome(Status.RETRY, f"tool output handling failed: {exc}", attempt=True)
+            outcome = self._tool_failed(rec, work, f"tool output handling failed: {exc}")
         except ToolFailed as exc:
             kept = self._keep_tool_log(exc.log_path)
             where = f"; log {kept}" if kept is not None else ""
-            outcome = _Outcome(
-                Status.RETRY, f"tool failed with exit code {exc.returncode}{where}", attempt=True
-            )
+            why = f"tool failed with exit code {exc.returncode}{where}"
+            outcome = self._tool_failed(rec, work, why)
         except (EncodeError, VmafError) as exc:
             outcome = _Outcome(Status.FLAGGED, str(exc))
         except ProbeError as exc:
             outcome = _Outcome(Status.FLAGGED, str(exc))
         except OSError as exc:
             if self._library_reachable():
-                outcome = _Outcome(Status.RETRY, f"I/O error: {exc}", attempt=True)
+                outcome = self._put_off(work, f"I/O error: {exc}", attempt=True)
             else:
-                outcome = self._put_off(rec, work, f"library unreachable: {exc}")
+                outcome = self._put_off(work, f"library unreachable: {exc}")
                 stop = STOP_LIBRARY_UNREACHABLE
         except Exception as exc:
             _log.exception("%s: unexpected error", rec.path)
             outcome = _Outcome(Status.FLAGGED, f"{type(exc).__name__}: {exc}")
         finally:
-            paused = outcome is not None and outcome.status is Status.PAUSED
-            self._release(work, keep_pieces=paused)
+            # Without an outcome (Ctrl+C in one of the handlers above) the record is as a crash
+            # leaves it, and the next run finds out what the pieces are good for.
+            keep = outcome is None or self._final(rec, outcome).keeps_pieces
+            self._release(work, keep_pieces=keep)
         self._finish(rec, outcome)
         return stop
 
@@ -1669,8 +1772,12 @@ def _run_locked(
     for rec in state.records(*IN_PROGRESS):  # left by a crash or a power cut
         share = pieces.saved_share(_work_folder(settings, rec) / PIECES_FOLDER)
         if share:
-            note = f"{_encoded_so_far(share)}, interrupted"
-            state.set_status(rec.path, Status.PAUSED, note, size=rec.size, mtime=rec.mtime)
+            so_far = _encoded_so_far(share)
+            # Cut off at the same point as before, it could go on like that: the others first.
+            again = _encoded_before(rec) == so_far
+            status = Status.RETRY if again else Status.PAUSED
+            note = f"{so_far}, interrupted{' again' if again else ''}"
+            state.set_status(rec.path, status, note, size=rec.size, mtime=rec.mtime)
     reset = state.reset_in_progress()
     if reset:
         _log.info("%d file(s) left in progress by an earlier run were reset to retry", reset)

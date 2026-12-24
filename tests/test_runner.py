@@ -270,6 +270,7 @@ class Fakes:
         self.delay_s = 0.0
         self.version = "ffmpeg version 1"
         self.joint_scores: list[float] = [96.0]
+        self.straight: list[float] = [96.0]  # the same windows in an encode without a stop
 
     def _check(self, stage: str, path: Path) -> None:
         stopping.check()  # as every real tool does
@@ -422,10 +423,24 @@ class Fakes:
     ) -> Sequence[float]:
         if spans is not None:
             self.calls.append(("joint_scores", source.path, output, list(spans)))
-            return self.joint_scores
+            return (self.joint_scores * len(spans))[: len(spans)]
         self.calls.append(("window_scores", source.path, output))
         self._check("window_scores", source.path)
         return self.scores
+
+    def straight_scores(
+        self,
+        tools: Tools,
+        source: MediaInfo,
+        crf: int,
+        settings: Settings,
+        workdir: Path,
+        reporter: Reporter,
+        spans: Sequence[tuple[float, float]],
+    ) -> Sequence[float]:
+        self.calls.append(("straight_scores", source.path, crf, list(spans)))
+        self._check("straight_scores", source.path)
+        return self.straight
 
     def _probe_encoded(self, path: Path, tools: Tools, reporter: Reporter) -> MediaInfo:
         """What the probe of an encoded output shows: 10-bit HEVC (like build_x265_cmd)."""
@@ -455,6 +470,7 @@ class Fakes:
             append_parts=self.append_parts,
             mux=self.mux,
             window_scores=self.window_scores,
+            straight_scores=self.straight_scores,
             verify=self.verify,
             probe=self.probe,
             timeline=self.timeline,
@@ -1094,6 +1110,7 @@ def test_default_pipeline_uses_the_real_stages() -> None:
     assert pipeline.search_crf is encode_module.search_crf
     assert pipeline.encode_full is encode_module.encode_full
     assert pipeline.window_scores is runner_module.guard_window_scores
+    assert pipeline.straight_scores is runner_module.straight_window_scores
 
 
 def test_guard_window_scores_scores_four_20s_windows_of_both_files(
@@ -3515,6 +3532,19 @@ def test_real_guard_window_scores_of_a_real_mux(tmp_path: Path) -> None:
         tools, info, clip, settings, tmp_path / "work", reporter
     )
     assert same > 99.0
+    # a window encoded for itself scores as it does in the film, and a coarser one worse
+    span = [(2.0, 3.0)]
+    (inside,) = runner_module.guard_window_scores(
+        tools, info, output, settings, tmp_path / "work", reporter, span
+    )
+    (alone,), (coarse,) = (
+        runner_module.straight_window_scores(
+            tools, info, crf, settings, tmp_path / "work", reporter, span
+        )
+        for crf in (24, 45)
+    )
+    assert alone == pytest.approx(inside, abs=1.5)
+    assert coarse < inside - 5
 
 
 @pytest.mark.integration

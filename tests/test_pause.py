@@ -37,7 +37,7 @@ from video_cleaner.runner import RunSummary
 from video_cleaner.scratch import Prefetcher
 from video_cleaner.state import FileRecord, State, Status, SubtitleStatus
 from video_cleaner.stopping import StopRequested
-from video_cleaner.tools import ToolFailed
+from video_cleaner.tools import ToolFailed, ToolNotFound
 from video_cleaner.verify import VerifyResult
 
 STAGES = [
@@ -89,6 +89,9 @@ def _stop(settings: Settings, state: State, stage: str = "encode_pieces") -> Fak
 def _kept(settings: Settings) -> list[str]:
     """What is in scratch, without the name of the work folder."""
     return [str(Path(*Path(name).parts[2:])) for name in _scratch_files(settings)]
+
+
+def _nothing(*_args: Any, **_kwargs: Any) -> None: ...
 
 
 def _film(settings: Settings, state: State, name: str = "a.mkv", est: int = 500) -> Path:
@@ -162,6 +165,35 @@ def test_ctrl_c_pauses_the_film_and_ends_the_run(settings: Settings, state: Stat
     assert _run(settings, state, _fakes()).completed == 1
 
 
+@pytest.mark.parametrize("first", [KeyboardInterrupt(), OSError("the share is gone")])
+def test_ctrl_c_while_a_problem_is_being_dealt_with_does_not_cost_the_pieces(
+    settings: Settings, state: State, monkeypatch: pytest.MonkeyPatch, first: BaseException
+) -> None:
+    """The second Ctrl+C of an impatient person, or one while a dead share is being asked."""
+    src = _film(settings, state)
+    _stop(settings, state)
+    fakes = _fakes()
+
+    def interrupted(*_args: Any) -> None:
+        raise KeyboardInterrupt
+
+    def fail(_p: Path) -> BaseException:
+        monkeypatch.setattr(pieces, "saved_share", interrupted)
+        monkeypatch.setattr(runner_module._Runner, "_library_reachable", interrupted)
+        return first
+
+    fakes.fail["mux"] = fail
+    with pytest.raises(KeyboardInterrupt):
+        _run(settings, state, fakes)
+    monkeypatch.undo()
+    monkeypatch.setattr(pieces, "PIECE_S", 20)
+    assert CHECKPOINT in _kept(settings)
+    reporter = RecordingReporter()
+    assert _run(settings, state, _fakes(), reporter=reporter).completed == 1
+    assert reporter.done[0] == "Resuming: a.mkv (100% encoded, interrupted)"
+    assert _status(state, src).status is Status.COMPLETED
+
+
 def test_the_stop_time_reaches_the_tools(settings: Settings, state: State) -> None:
     """The run itself sets the stop signal that the tools and the copy look at."""
     src = _film(settings, state)
@@ -189,10 +221,12 @@ def test_a_stop_while_waiting_for_the_next_copy_leaves_nothing_of_it(
         raise StopRequested
 
     cancelled: list[bool] = []
+    limits: list[float | None] = []
     real_cancel = Prefetcher.cancel
 
     def cancel(self: Prefetcher, timeout: float | None = None) -> None:
         cancelled.append(True)
+        limits.append(timeout)
         real_cancel(self, timeout)
 
     monkeypatch.setattr(Prefetcher, "result", stopped)
@@ -201,6 +235,7 @@ def test_a_stop_while_waiting_for_the_next_copy_leaves_nothing_of_it(
     assert (summary.completed, summary.stopped_by_deadline) == (1, True)
     assert _status(state, second).status is Status.PAUSED
     assert cancelled == [True]
+    assert limits == [runner_module._PREFETCH_STOP_S]  # a read that hangs is not waited for
     assert _scratch_files(settings) == []
 
 
@@ -235,11 +270,13 @@ def test_a_film_stopped_twice_with_nothing_to_show_goes_behind_the_others(
     twice = _status(state, src)
     assert (twice.status, twice.attempts) == (Status.RETRY, 0)
     assert "stopped twice" in twice.note
-    assert _scratch_files(settings) == []
+    assert _kept(settings) == [CHECKPOINT]  # the CRF that was found, and nothing else
     last = _fakes()
     _run(settings, state, last)
     assert _status(state, other).status is Status.COMPLETED
     assert [c[1].name for c in last.calls if c[0] == "copy"][:1] == ["b.mkv"]
+    searched = [c[1].name.split("-", 1)[1] for c in last.calls if c[0] == "search_crf"]
+    assert searched == ["b.mkv"]
 
 
 def test_a_film_that_gets_further_every_time_stays_first(settings: Settings, state: State) -> None:
@@ -287,6 +324,18 @@ def test_an_encode_that_cannot_be_carried_on_starts_over(
     assert call[2].runs == ()
     assert "search_crf" in again.names()
     assert "starts over" in caplog.text
+
+
+def test_an_encode_that_has_to_start_over_is_not_taken_for_a_finished_one(
+    settings: Settings, state: State
+) -> None:
+    src = _film(settings, state)
+    _stop(settings, state)
+    changed = _fakes("search_crf")
+    changed.version = "ffmpeg version 2"
+    _run(settings, state, changed)
+    assert _status(state, src).note.startswith("nothing encoded yet")
+    assert _scratch_files(settings) == []
 
 
 def test_pieces_that_do_not_match_are_replaced_by_one_pass(
@@ -344,6 +393,20 @@ def test_the_quality_is_measured_where_the_encode_was_carried_on(
     assert "joint_scores" not in never_stopped.names()
 
 
+def test_a_hard_scene_where_the_encode_was_carried_on_is_no_reason_to_start_over(
+    settings: Settings, state: State
+) -> None:
+    _film(settings, state)
+    _stop(settings, state)
+    _stop(settings, state)
+    again = _fakes()
+    again.joint_scores = [96.0, 80.0]  # the floor is 88
+    again.straight = [80.9]  # without a stop it would be below the floor as well
+    assert _run(settings, state, again).completed == 1
+    (straight,) = [c for c in again.calls if c[0] == "straight_scores"]
+    assert straight[2:] == (again.crf.crf, [(39.0, 20.0)])  # only the window in question
+
+
 @pytest.mark.parametrize("problem", ["joint", "verify"])
 def test_a_resumed_encode_that_turns_out_wrong_starts_over(
     settings: Settings, state: State, problem: str
@@ -353,6 +416,7 @@ def test_a_resumed_encode_that_turns_out_wrong_starts_over(
     again = _fakes()
     if problem == "joint":
         again.joint_scores = [87.0]
+        again.straight = [88.1]
         again.scores = [10.0]  # everything after it is wrong too: not a matter of quality
     else:
         again.verify_result = VerifyResult(False, "frames are missing")
@@ -486,6 +550,32 @@ def test_a_crash_with_nothing_saved_starts_over_after_the_others(
     assert _status(state, other).status is Status.COMPLETED
 
 
+def test_a_film_that_crashes_at_the_same_point_again_goes_behind_the_others(
+    settings: Settings, state: State
+) -> None:
+    """Whatever makes the computer or the program end there must not keep the others waiting."""
+    src = _crash(settings, state).path
+    _film(settings, state, "b.mkv", est=1)
+    fakes = _fakes()
+
+    def crash_once_more(_p: Path) -> BaseException:
+        fakes.fail.clear()
+        return SystemError("the power is gone")
+
+    # The record stays as a crash leaves it: nothing that follows is carried out.
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(runner_module._Runner, "_finish", _nothing)
+        patched.setattr(runner_module._Runner, "_release", _nothing)
+        fakes.fail["timeline"] = crash_once_more
+        _run(settings, state, fakes, only=src)
+    assert _status(state, src).status is Status.ENCODING
+    last = _fakes()
+    _run(settings, state, last)
+    encoded = [c for c in last.calls if c[0] == "encode_pieces"]
+    assert [c[1].name.split("-", 1)[1] for c in encoded] == ["b.mkv", "a.mkv"]
+    assert [run.number for run in encoded[1][2].runs] == [0]  # its pieces are still there
+
+
 def test_cleaning_up_never_touches_a_paused_film_out_of_scope(
     settings: Settings, state: State
 ) -> None:
@@ -504,10 +594,59 @@ def test_a_delivery_that_a_crash_cut_off_is_finished_for_a_paused_film_too(
     src = _film(settings, state)
     _run(settings, state, _fakes())
     state.set_status(src, Status.PAUSED, "100% encoded")
+    rec = _status(state, src)
+    folder = runner_module._work_folder(settings, rec) / "pieces"
+    folder.mkdir(parents=True)
+    (folder / "r0-00000.mkv").write_bytes(b"a piece")
     fakes = _fakes()
     _run(settings, state, fakes)
     assert _status(state, src).status is Status.COMPLETED
     assert "copy" not in fakes.names()
+    assert _scratch_files(settings) == []
+
+
+def test_a_row_without_its_file_does_not_keep_a_paused_film_from_being_delivered(
+    settings: Settings, state: State
+) -> None:
+    """A crash right after the row was written: neither the file nor its .part is there."""
+    src = _film(settings, state)
+    _run(settings, state, _fakes())
+    (settings.completed_dir / "a.mkv").unlink()
+    state.set_status(src, Status.PAUSED, "100% encoded")
+    assert _run(settings, state, _fakes()).completed == 1
+    assert (settings.completed_dir / "a.mkv").is_file()
+    assert len(read_manifest(settings.completed_dir / "manifest.csv")) == 1
+
+
+def test_a_paused_film_keeps_its_place_in_the_completed_folder(
+    settings: Settings, state: State
+) -> None:
+    """Two films that would become the same file: neither may be delivered over the other."""
+    paused = _film(settings, state, "a.mkv", est=900)
+    _stop(settings, state)
+    other = _film(settings, state, "a.avi", est=1)
+    assert _run(settings, state, _fakes(), only=other).completed == 0
+    assert _status(state, other).status is Status.FLAGGED
+    assert "collides" in _status(state, other).note
+    assert _status(state, paused).status is Status.PAUSED
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are a Windows thing")
+def test_cleaning_up_does_not_follow_a_junction(
+    settings: Settings, state: State, tmp_path: Path
+) -> None:
+    import _winapi
+
+    src = _film(settings, state)
+    _stop(settings, state)
+    folder = runner_module._work_folder(settings, _status(state, src))
+    shutil.rmtree(folder)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "precious.txt").write_bytes(b"not ours")
+    _winapi.CreateJunction(str(elsewhere), str(folder))
+    _run(settings, state, _fakes(), only=_film(settings, state, "b.mkv"))
+    assert (elsewhere / "precious.txt").is_file()
 
 
 # --- a problem that is not the film's ----------------------------------------------------------
@@ -523,6 +662,96 @@ def test_a_full_scratch_does_not_cost_the_finished_pieces(tmp_path: Path) -> Non
         assert paused.status is Status.PAUSED
         assert paused.note.startswith("100% encoded, scratch full")
         assert CHECKPOINT in _kept(settings)
+
+
+def test_a_film_that_never_fits_into_scratch_does_not_keep_the_others_waiting(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path, scratch_cap_bytes=2900)
+    with _open_state(settings) as state:
+        src = _film(settings, state, est=900)
+        _run(settings, state, _fakes())
+        small = _source(settings, "b.mkv", size=300)
+        _plan(state, small, est=1)
+        _run(settings, state, _fakes())  # no further than before
+        assert _status(state, src).note.startswith("100% encoded, scratch full")
+        assert (_status(state, src).status, _status(state, src).attempts) == (Status.RETRY, 0)
+        last = _fakes()
+        _run(settings, state, last)
+        assert _status(state, small).status is Status.COMPLETED
+        assert [c[1].name for c in last.calls if c[0] == "copy"][:1] == ["b.mkv"]
+        assert CHECKPOINT in _kept(settings)  # nothing of the encode is lost
+
+
+def test_the_copy_of_the_next_film_makes_room_for_the_current_one(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, scratch_cap_bytes=3999)  # one film needs 3000
+    with _open_state(settings) as state:
+        _film(settings, state, "a.mkv", est=900)
+        _film(settings, state, "b.mkv", est=100)
+        summary = _run(settings, state, _fakes())
+        assert (summary.completed, summary.stop_reason) == (2, "")
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (OSError("the network path was not found"), "library unreachable"),
+        (ToolNotFound("mkvmerge"), "tool not found: mkvmerge"),
+    ],
+)
+def test_a_problem_that_ends_the_run_does_not_cost_the_pieces(
+    settings: Settings,
+    state: State,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    reason: str,
+) -> None:
+    src = _film(settings, state)
+    _stop(settings, state)
+    fakes = _fakes()
+
+    def fail(_p: Path) -> BaseException:
+        monkeypatch.setattr(runner_module._Runner, "_library_reachable", lambda _self: False)
+        return error
+
+    fakes.fail["copy"] = fail
+    assert reason in _run(settings, state, fakes).stop_reason
+    monkeypatch.undo()
+    monkeypatch.setattr(pieces, "PIECE_S", 20)
+    paused = _status(state, src)
+    assert (paused.status, paused.attempts) == (Status.PAUSED, 0)
+    assert CHECKPOINT in _kept(settings)
+
+
+@pytest.mark.parametrize("stage", ["copy", "mux"])
+def test_a_passing_read_error_costs_an_attempt_but_not_the_pieces(
+    settings: Settings, state: State, stage: str
+) -> None:
+    src = _film(settings, state)
+    _stop(settings, state)
+    fakes = _fakes()
+    fakes.fail[stage] = lambda _p: OSError("the network name is no longer available")
+    for attempt in (1, 2):
+        assert _run(settings, state, fakes).retry == 0
+        paused = _status(state, src)
+        assert (paused.status, paused.attempts) == (Status.PAUSED, attempt)
+        assert "I/O error" in paused.note
+        assert CHECKPOINT in _kept(settings)
+    _run(settings, state, fakes)
+    assert _status(state, src).status is Status.FLAGGED  # it cannot go on for ever
+    assert _scratch_files(settings) == []
+
+
+def test_a_paused_film_that_cannot_be_delivered_any_more_leaves_nothing(
+    settings: Settings, state: State
+) -> None:
+    src = _film(settings, state)
+    _stop(settings, state)
+    settings.completed_dir.mkdir(parents=True, exist_ok=True)
+    (settings.completed_dir / "a.mkv").write_bytes(b"somebody put this here")
+    _run(settings, state, _fakes())
+    assert _status(state, src).status is Status.FLAGGED
+    assert _scratch_files(settings) == []
 
 
 def test_a_manifest_that_cannot_be_written_does_not_cost_the_encode(
@@ -542,16 +771,24 @@ def test_a_manifest_that_cannot_be_written_does_not_cost_the_encode(
     assert next(c for c in again.calls if c[0] == "encode_pieces")[2].encoded
 
 
-def test_a_tool_that_fails_costs_the_pieces_and_an_attempt(
+def test_a_tool_that_fails_costs_the_pieces_only_when_it_fails_again(
     settings: Settings, state: State
 ) -> None:
+    """It may have been the disk or the memory; or it is the pieces that it cannot cope with."""
     src = _film(settings, state)
     fakes = _fakes()
     fakes.fail["encode_pieces"] = lambda _p: ToolFailed(3, "ffmpeg", None)
     _run(settings, state, fakes)
-    record = _status(state, src)
-    assert (record.status, record.attempts) == (Status.RETRY, 1)
+    once = _status(state, src)
+    assert (once.status, once.attempts) == (Status.PAUSED, 1)
+    assert once.note.startswith("40% encoded, tool failed with exit code 3")
+    assert CHECKPOINT in _kept(settings)
+    _run(settings, state, fakes)
+    twice = _status(state, src)
+    assert (twice.status, twice.attempts) == (Status.RETRY, 2)
     assert _scratch_files(settings) == []
+    _run(settings, state, fakes)
+    assert _status(state, src).status is Status.FLAGGED
 
 
 def test_a_subtitle_that_got_lost_does_not_cost_the_pieces(

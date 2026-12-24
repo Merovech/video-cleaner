@@ -22,6 +22,7 @@ import json
 import logging
 import math
 import re
+from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,7 +32,7 @@ from video_cleaner.atomicio import write_text_atomic
 from video_cleaner.cmdline import PROGRESS_OPTIONS, Option, flatten
 from video_cleaner.config import Settings
 from video_cleaner.encode import EncodeError, x265_options
-from video_cleaner.frametimes import NoFrameTimes, read_frame_times
+from video_cleaner.frametimes import NoFrameTimes, read_all_frames, read_frame_times
 from video_cleaner.mux import NewVideo
 from video_cleaner.probe import MediaInfo
 from video_cleaner.progress import Progress, Reporter, parse_ffmpeg_progress
@@ -48,6 +49,10 @@ _PIECE_NAME = re.compile(r"r\d+-\d+\.mkv")
 # A frame of a piece is the source's frame if their times are this close: Matroska rounds a time
 # to the millisecond, twice here, and even at 120 frames per second two frames are 8 ms apart.
 _SAME_TIME_S = 0.003
+# How far apart times can seem to start that were rounded to milliseconds, and how much a frame
+# rate worked out from them can differ from the real one (23.976 and 24 differ by 0.1%).
+_ROUNDED_BY_MS = 1.001
+_SAME_RATE = 4e-4
 
 
 class NoMatch(Exception):
@@ -245,32 +250,87 @@ def timeline(tools: Tools, info: MediaInfo, placed: MediaInfo, reporter: Reporte
 
     *placed* is *info* itself for a Matroska file. mkvmerge moves the tracks of an MP4 file, and
     by how much depends on which of them it is given, so an MP4 is first remuxed as a whole and
-    *placed* is the result.
+    *placed* is the result. mkvmerge also keeps the frames that an MP4 says are not to be shown.
+    The encoder never sees those, so they are left out here.
     """
     if not can_resume(info):
         return Timeline(placed, None, reason=f"it is not an MKV or MP4 file ({info.container})")
     reporter.stage(f"read the frame times: {info.path.name}")
 
-    def read(file: MediaInfo) -> tuple[float, ...]:
-        times = read_frame_times(
+    def read(file: MediaInfo) -> list[tuple[float, bool]]:
+        return read_all_frames(
             tools, file.path, reporter, label="frame times", duration_s=file.duration_s
         )
-        return tuple(times)
 
     try:
-        times = read(info)
-        moved = times if placed is info else read(placed)
+        stored = read(info)
+        moved = stored if placed is info else read(placed)
+        shown = [index for index, (_, is_shown) in enumerate(stored) if is_shown]
+        if not shown:
+            raise NoFrameTimes("no video frames")
     except (NoFrameTimes, ToolFailed) as exc:
         delay_s = info.start_s if placed is info else 0.0
         return Timeline(placed, None, reason=str(exc), delay_s=delay_s)
-    shift = moved[0] - times[0]
+    first = min(shown[0], len(moved) - 1)
+    shift = moved[first][0] - stored[shown[0]][0]
     delay_s = info.start_s + shift
-    if len(moved) != len(times) or any(
-        abs(new - old - shift) > _SAME_TIME_S for old, new in zip(times, moved, strict=True)
+    if len(moved) != len(stored) or any(
+        abs(new - old - shift) > _SAME_TIME_S
+        for (old, _), (new, _) in zip(stored, moved, strict=True)
     ):
         reason = "mkvmerge does not keep its frames as they are"
         return Timeline(placed, None, reason=reason, delay_s=delay_s)
-    return Timeline(placed, Frames(times, info.start_s), moved, delay_s=delay_s)
+    times = tuple(stored[index][0] for index in shown)
+    belongs = tuple(moved[index][0] for index in shown)
+    return Timeline(placed, Frames(times, info.start_s), belongs, delay_s=delay_s)
+
+
+# --- the frame rate ------------------------------------------------------------------------
+
+
+def _frame_gap_ms(ms: Sequence[float]) -> float:
+    """How far apart the frames of a film are, whose times *ms* were rounded to milliseconds.
+
+    The mean of all gaps that are as long as most are; and if that is about what a usual frame
+    rate (a whole number, or one times 1000/1001) gives, then exactly that.
+    """
+    gaps = [after - before for before, after in itertools.pairwise(ms)]
+    usual = Counter(round(gap) for gap in gaps).most_common(1)[0][0]
+    alike = [gap for gap in gaps if abs(round(gap) - usual) <= 1]
+    mean = sum(alike) / len(alike)
+    rate = 1000 / mean
+    known = min((float(round(rate)), round(rate * 1.001) / 1.001), key=lambda one: abs(one - rate))
+    return 1000 / known if abs(known - rate) < _SAME_RATE * rate else mean
+
+
+def unrounded_ms(times: Sequence[float]) -> list[float]:
+    """*times* in milliseconds, as they were before Matroska rounded each to a whole one.
+
+    mkvmerge writes the most common gap between two frames into the file as their duration, and
+    ffmpeg and players take the frame rate from that. Of rounded times that is 42 ms for a film
+    with 23.976 frames a second, so 23.81. Every stretch of frames that are evenly apart but for
+    the rounding is therefore given out exactly even; no frame moves by more than half a
+    millisecond, and times that are really uneven stay as they are.
+    """
+    ms = [when * 1000 for when in times]
+    if len(ms) < 2:
+        return ms
+    gap = _frame_gap_ms(ms)
+    even: list[float] = []
+    while len(even) < len(ms):
+        begin = len(even)
+        low = high = ms[begin]  # where a stretch that starts here can start at
+        end = begin + 1
+        while end < len(ms):
+            start = ms[end] - (end - begin) * gap
+            if max(high, start) - min(low, start) > _ROUNDED_BY_MS:
+                break
+            low, high = min(low, start), max(high, start)
+            end += 1
+        even.extend((low + high) / 2 + index * gap for index in range(end - begin))
+    if any(round(after) <= round(before) for before, after in itertools.pairwise(even)):
+        return ms  # frames only a millisecond apart
+    return even
 
 
 # --- encoding ------------------------------------------------------------------------------
@@ -374,6 +434,12 @@ def _pieces(folder: Path, saved: Checkpoint) -> list[tuple[Run, Path]]:
     return [(run, path) for run in saved.runs for path in _finished(folder, run)]
 
 
+def forget(folder: Path) -> None:
+    """Remove the checkpoint in *folder* and every piece."""
+    (folder / CHECKPOINT).unlink(missing_ok=True)
+    remove_pieces(folder)
+
+
 def remove_pieces(folder: Path, keep: Iterable[Path] = ()) -> None:
     """Remove every piece in *folder* but those to *keep*."""
     kept = {path.name for path in keep}
@@ -441,7 +507,7 @@ def encode_pieces(
     else:
         placed = line.placed
     times = folder / _TIMES
-    listed = "".join(f"{when * 1000:.3f}\n" for when in placed)
+    listed = "".join(f"{when:.6f}\n" for when in unrounded_ms(placed))
     write_text_atomic(times, f"# timestamp format v2\n{listed}")
     return Encoded(
         video=NewVideo(tuple(files), times),

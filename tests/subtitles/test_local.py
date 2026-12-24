@@ -14,6 +14,7 @@ from typing import Any, cast
 
 import pytest
 
+from video_cleaner.paths import is_link_like
 from video_cleaner.subtitles import local
 from video_cleaner.subtitles.local import (
     AMBIGUITY_MARGIN,
@@ -639,10 +640,10 @@ def test_a_windows_reparse_point_counts_as_a_link() -> None:
 
     symlink = types.SimpleNamespace(is_symlink=lambda: True)
 
-    assert local.is_link_like(cast("os.DirEntry[str]", symlink)) is True
-    assert local.is_link_like(cast("os.DirEntry[str]", reparse)) is True
-    assert local.is_link_like(cast("os.DirEntry[str]", plain)) is False
-    assert local.is_link_like(cast("os.DirEntry[str]", posix)) is False
+    assert is_link_like(cast("os.DirEntry[str]", symlink)) is True
+    assert is_link_like(cast("os.DirEntry[str]", reparse)) is True
+    assert is_link_like(cast("os.DirEntry[str]", plain)) is False
+    assert is_link_like(cast("os.DirEntry[str]", posix)) is False
 
 
 # ---------------------------------------------------------------- matching
