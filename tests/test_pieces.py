@@ -14,6 +14,7 @@ import pytest
 from media import RecordingReporter, make_clip, run_command
 from video_cleaner import pieces, stopping
 from video_cleaner.config import Settings
+from video_cleaner.frametimes import read_frame_times
 from video_cleaner.pieces import Checkpoint, Frames, Key, NoMatch, Run
 from video_cleaner.probe import MediaInfo, probe
 from video_cleaner.runner import mux
@@ -237,7 +238,7 @@ class _Film:
 
     def join(self, encoded: pieces.Encoded) -> list[float]:
         mux(self.tools, [self.placed.path], encoded.video, self.output, self.rep)
-        return pieces.packet_times(self.tools, self.output, self.rep, label="output")
+        return read_frame_times(self.tools, self.output, self.rep, label="output")
 
 
 def _audio_start(tools: Tools, path: Path) -> float:
@@ -273,7 +274,7 @@ def test_a_film_stopped_twice_has_every_frame_at_its_own_time(
     encoded = film.encode()
 
     assert len(encoded.resumed_at_s) == 2
-    want = pieces.packet_times(tools, film.placed.path, film.rep, label="source")
+    want = read_frame_times(tools, film.placed.path, film.rep, label="source")
     got = film.join(encoded)
     assert len(got) == len(want) == len(encoded.times)
     assert max(abs(a - b) for a, b in zip(got, want, strict=True)) < 0.0011
@@ -441,7 +442,7 @@ def test_a_source_without_a_time_for_every_frame_is_encoded_in_one_pass(
 
 def test_frames_a_player_does_not_show_do_not_count(monkeypatch: pytest.MonkeyPatch) -> None:
     _ffprobe_says(monkeypatch, "-0.040,KD_\n0.080,___\n0.000,K__\n0.040,___\n")
-    times = pieces.packet_times(_no_tools(), Path("f.mkv"), RecordingReporter(), label="x")
+    times = read_frame_times(_no_tools(), Path("f.mkv"), RecordingReporter(), label="x")
     assert times == [0.0, 0.04, 0.08]
 
 
@@ -456,4 +457,4 @@ def _ffprobe_says(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
         list(parser(text.splitlines(keepends=True)))
         return ToolResult(returncode=0, stdout="", stderr_tail="")
 
-    monkeypatch.setattr(pieces, "run_tool", fake)
+    monkeypatch.setattr("video_cleaner.frametimes.run_tool", fake)

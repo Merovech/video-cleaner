@@ -31,6 +31,7 @@ from video_cleaner.atomicio import write_text_atomic
 from video_cleaner.cmdline import PROGRESS_OPTIONS, Option, flatten
 from video_cleaner.config import Settings
 from video_cleaner.encode import EncodeError, x265_options
+from video_cleaner.frametimes import NoFrameTimes, read_frame_times
 from video_cleaner.mux import NewVideo
 from video_cleaner.probe import MediaInfo
 from video_cleaner.progress import Progress, Reporter, parse_ffmpeg_progress
@@ -47,15 +48,10 @@ _PIECE_NAME = re.compile(r"r\d+-\d+\.mkv")
 # A frame of a piece is the source's frame if their times are this close: Matroska rounds a time
 # to the millisecond, twice here, and even at 120 frames per second two frames are 8 ms apart.
 _SAME_TIME_S = 0.003
-_PROGRESS_EVERY = 5000
 
 
 class NoMatch(Exception):
     """The encoded frames are not the source's, one for one: they cannot be carried on with."""
-
-
-class _NoTimes(Exception):
-    """A file does not have a usable time for every video frame."""
 
 
 # --- the checkpoint ------------------------------------------------------------------------
@@ -241,62 +237,6 @@ def can_resume(info: MediaInfo) -> bool:
     return is_matroska(info) or "mp4" in info.container.split(",")
 
 
-def packet_times(
-    tools: Tools,
-    path: Path,
-    reporter: Reporter,
-    *,
-    label: str,
-    duration_s: float = 0.0,
-    strict: bool = False,
-) -> list[float]:
-    """The time of every frame of the first video stream of *path*, in the order they are shown,
-    without the frames that are marked as never shown. Raises `_NoTimes`, or `ToolFailed`.
-
-    *strict* also takes any complaint of ffprobe for damage: it reads a file that was cut short
-    up to the cut, and says so without failing. A source may have harmless ones.
-    """
-    times: list[float] = []
-    missing = 0
-
-    def collect(lines: Iterable[str]) -> Iterator[Progress]:
-        nonlocal missing
-        for line in lines:
-            when, _, flags = line.strip().partition(",")
-            if not flags or "D" in flags:
-                continue
-            try:
-                times.append(float(when))
-            except ValueError:
-                missing += 1
-                continue
-            if duration_s > 0 and len(times) % _PROGRESS_EVERY == 0:
-                percent = min(100.0, max(0.0, times[-1] / duration_s * 100.0))
-                yield Progress(percent=percent, fps=None, speed=None, eta_s=None)
-
-    cmd = [
-        str(tools.ffprobe),
-        *flatten(
-            ("-v", "error"),  # print nothing but errors
-            ("-select_streams", "V:0"),  # the first real video stream
-            ("-show_entries", "packet=pts_time,flags"),  # per frame: its time and its marks
-            ("-of", "csv=p=0"),  # plain comma-separated values
-            (str(path),),
-        ),
-    ]
-    result = run_tool(cmd, label=f"{label} {path.name}", reporter=reporter, parser=collect)
-    if strict and result.stderr_tail.strip():
-        raise _NoTimes(result.stderr_tail.strip())
-    if missing:
-        raise _NoTimes(f"{missing} video frames without a time")
-    if not times:
-        raise _NoTimes("no video frames")
-    times.sort()
-    if any(a == b for a, b in itertools.pairwise(times)):
-        raise _NoTimes("video frames with the same time")
-    return times
-
-
 def timeline(tools: Tools, info: MediaInfo, placed: MediaInfo, reporter: Reporter) -> Timeline:
     """Read where every frame of *info* belongs.
 
@@ -309,7 +249,7 @@ def timeline(tools: Tools, info: MediaInfo, placed: MediaInfo, reporter: Reporte
     reporter.stage(f"read the frame times: {info.path.name}")
 
     def read(file: MediaInfo) -> tuple[float, ...]:
-        times = packet_times(
+        times = read_frame_times(
             tools, file.path, reporter, label="frame times", duration_s=file.duration_s
         )
         return tuple(times)
@@ -317,7 +257,7 @@ def timeline(tools: Tools, info: MediaInfo, placed: MediaInfo, reporter: Reporte
     try:
         times = read(info)
         moved = times if placed is info else read(placed)
-    except (_NoTimes, ToolFailed) as exc:
+    except (NoFrameTimes, ToolFailed) as exc:
         delay_s = info.start_s if placed is info else 0.0
         return Timeline(placed, None, reason=str(exc), delay_s=delay_s)
     shift = moved[0] - times[0]
@@ -379,8 +319,8 @@ def _frames_in(
     """How many frames *path* holds if they are the source's from *done* on; 0 if the file is
     damaged. Raises `NoMatch` if it is not, and holds other frames."""
     try:
-        times = packet_times(tools, path, reporter, label="check piece", strict=True)
-    except (_NoTimes, ToolFailed) as exc:
+        times = read_frame_times(tools, path, reporter, label="check piece", strict=True)
+    except (NoFrameTimes, ToolFailed) as exc:
         _log.warning("%s is damaged: %s", path, exc)
         return 0
     want = frames.times[done : done + len(times)]
@@ -491,8 +431,8 @@ def encode_pieces(
         own: list[float] = []
         for path in files:
             try:
-                own += packet_times(tools, path, reporter, label="read piece", strict=True)
-            except (_NoTimes, ToolFailed) as exc:
+                own += read_frame_times(tools, path, reporter, label="read piece", strict=True)
+            except (NoFrameTimes, ToolFailed) as exc:
                 raise NoMatch(f"{path.name} is damaged: {exc}") from exc
         placed = tuple(when + line.delay_s for when in own)
     else:

@@ -19,6 +19,7 @@ from video_cleaner import verify as verify_module
 from video_cleaner.config import Settings
 from video_cleaner.consolefmt import Level
 from video_cleaner.encode import encode_full
+from video_cleaner.frametimes import NoFrameTimes
 from video_cleaner.mux import NewVideo, SubtitleInput
 from video_cleaner.probe import (
     AudioStream,
@@ -29,8 +30,14 @@ from video_cleaner.probe import (
     probe,
 )
 from video_cleaner.progress import Progress, Reporter
-from video_cleaner.tools import ToolResult, Tools, locate_tools
-from video_cleaner.verify import TEN_BIT_PIX_FMTS, VerifyResult, decode_errors, verify_output
+from video_cleaner.tools import ToolFailed, ToolResult, Tools, locate_tools
+from video_cleaner.verify import (
+    TEN_BIT_PIX_FMTS,
+    Timing,
+    VerifyResult,
+    decode_errors,
+    verify_output,
+)
 
 TOOLS = Tools(ffmpeg=Path("ffmpeg"), ffprobe=Path("ffprobe"), mkvmerge=Path("mkvmerge"))
 GIB = 1024**3
@@ -563,3 +570,53 @@ def test_real_decode_check_accepts_uneven_frame_times(tmp_path: Path) -> None:
         ]
     )  # fmt: skip
     assert decode_errors(tools, uneven, REPORTER) == ""
+
+
+# --- picture and sound together ----------------------------------------------------------------
+
+FRAME_TIMES = [0.083, 0.125, 0.167]
+
+
+def _verify_times(got: Any, starts: tuple[float | None, ...] = (0.0, 0.01)) -> VerifyResult:
+    def with_starts(info: MediaInfo, values: tuple[float | None, ...]) -> MediaInfo:
+        audio = zip(info.audio, values, strict=True)
+        return dataclasses.replace(
+            info, audio=tuple(dataclasses.replace(a, start_s=v) for a, v in audio)
+        )
+
+    def times_fn(tools: Tools, path: Path, reporter: Reporter, *, label: str) -> list[float]:
+        assert path == OUTPUT
+        if isinstance(got, Exception):
+            raise got
+        return list(got)
+
+    out = with_starts(_info(OUTPUT, size=GIB, codec="hevc", pix_fmt="yuv420p10le"), starts)
+    timing = Timing(FRAME_TIMES, with_starts(ORIGINAL, (0.0, 0.01)))
+    return _verify(out, timing=timing, times_fn=times_fn)
+
+
+def test_verify_accepts_every_frame_at_its_time() -> None:
+    assert _verify_times([0.083, 0.126, 0.167]).ok
+    assert _verify_times(FRAME_TIMES, starts=(None, 0.01)).ok  # not reported: nothing to compare
+
+
+@pytest.mark.parametrize(
+    ("got", "why"),
+    [
+        ([0.083, 0.125], "2 video frames in the output, 3 expected"),
+        ([0.083, 0.125, 0.167, 0.2], "4 video frames in the output, 3 expected"),
+        ([0.0, 0.042, 0.084], "video frame 1 is at 0.000 s in the output, 0.083 s expected"),
+        (NoFrameTimes("no video frames"), "no video frames"),
+        (ToolFailed(1, "ffprobe", None), "exited with code 1"),
+    ],
+)
+def test_verify_rejects_frames_that_are_missing_or_moved(got: Any, why: str) -> None:
+    result = _verify_times(got)
+    assert not result.ok and not result.too_large
+    assert why in result.reason
+
+
+def test_verify_rejects_sound_that_was_moved() -> None:
+    result = _verify_times(FRAME_TIMES, starts=(0.0, 0.093))
+    assert not result.ok
+    assert "audio stream 2 starts at 0.093 s in the output, 0.010 s expected" in result.reason
