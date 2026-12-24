@@ -27,7 +27,7 @@ from typing import Any
 from video_cleaner.probe import MediaInfo
 from video_cleaner.subtitles.models import QuotaInfo
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _log = logging.getLogger("video_cleaner.state")
 _BUSY_TIMEOUT_S = 30.0
 # A real tried_ids list is a handful of ids; anything past this is damage, not a record.
@@ -125,6 +125,18 @@ CREATE TABLE IF NOT EXISTS subtitles (
 )
 """
 _SUBTITLES_INDEX = "CREATE INDEX IF NOT EXISTS subtitles_status ON subtitles (status)"
+# Cues per hour of a forced subtitle track, keyed on the file version and the stream index.
+# Measuring one reads the whole file over the network, so survey does it once per version.
+_DENSITIES_TABLE = """
+CREATE TABLE IF NOT EXISTS cue_densities (
+    path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime REAL NOT NULL,
+    stream INTEGER NOT NULL,
+    density REAL NOT NULL,
+    PRIMARY KEY (path, size, mtime, stream)
+)
+"""
 
 _SCHEMA = (
     """
@@ -157,6 +169,8 @@ CREATE TABLE IF NOT EXISTS events (
     + ";\n"
     + _SUBTITLES_INDEX
     + ";\n"
+    + _DENSITIES_TABLE
+    + ";\n"
 )
 
 _PLAN_HASH_KEY = "plan_ack_hash"
@@ -175,6 +189,7 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     2: ("ALTER TABLE files ADD COLUMN movie_hash TEXT",),
     3: ("ALTER TABLE files ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",),
     4: (_SUBTITLES_TABLE, _SUBTITLES_INDEX),
+    5: (_DENSITIES_TABLE,),
 }
 # Outcomes that never replace a FOUND record.
 _NEVER_OVER_FOUND = frozenset(
@@ -764,6 +779,30 @@ class State:
         for status, n in rows:
             result[SubtitleStatus(status)] = int(n)
         return result
+
+    def cue_density(self, path: Path, size: int, mtime: float, stream: int) -> float | None:
+        """The remembered cues per hour of subtitle *stream* of exactly this file version."""
+        key = _key(path)
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT density FROM cue_densities "
+                "WHERE path = ? AND size = ? AND mtime = ? AND stream = ?",
+                (key, size, mtime, stream),
+            ).fetchone()
+        return None if row is None else float(row[0])
+
+    def set_cue_density(
+        self, path: Path, size: int, mtime: float, stream: int, density: float
+    ) -> None:
+        """Remember a measured density (see `cue_density`), replacing an earlier one."""
+        key = _key(path)
+        with self._tx(write=True) as conn:
+            conn.execute(
+                "INSERT INTO cue_densities (path, size, mtime, stream, density) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(path, size, mtime, stream) "
+                "DO UPDATE SET density = excluded.density",
+                (key, size, mtime, stream, density),
+            )
 
     def reset_subtitle(self, path: Path, size: int, mtime: float) -> None:
         """Make an UNAVAILABLE or UNCLEAR record WANTED again, forgetting what was tried.

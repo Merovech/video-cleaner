@@ -264,10 +264,19 @@ def _measure_densities(
     tools: Tools,
     reporter: Reporter,
     density_fn: DensityFn,
+    state: State,
 ) -> dict[int, float]:
-    """Cues per hour of the forced English text tracks of *info*; nothing else is measured."""
+    """Cues per hour of the forced English text tracks of *info*; nothing else is measured.
+
+    A density measured by an earlier survey of the same file version is reused: measuring one
+    reads the whole file. A failed measurement is not remembered, so the next survey tries again.
+    """
     densities: dict[int, float] = {}
     for stream in density_candidates(info):
+        known = state.cue_density(info.path, info.size, info.mtime, stream.index)
+        if known is not None:
+            densities[stream.index] = known
+            continue
         density = density_fn(
             tools,
             info.path,
@@ -286,6 +295,8 @@ def _measure_densities(
                 info.path,
                 stream.index,
             )
+        else:
+            state.set_cue_density(info.path, info.size, info.mtime, stream.index, density)
         densities[stream.index] = density
     return densities
 
@@ -314,7 +325,7 @@ def _classify_subtitles(
     if existing is not None and existing.status is SubtitleStatus.FOUND and existing.cache_path:
         return _Subtitles(english=NONE_EMBEDDED, needs_subs=True)
 
-    densities = _measure_densities(info, settings, tools, reporter, density_fn)
+    densities = _measure_densities(info, settings, tools, reporter, density_fn, state)
     verdict = classify_embedded(info, densities, threshold=settings.forced_full_cues_per_hour)
     english_audio = any(is_english(a.language) for a in info.audio)
     if verdict.verdict is EmbeddedVerdict.HAS_ENGLISH:

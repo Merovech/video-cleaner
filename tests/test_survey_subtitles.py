@@ -933,3 +933,54 @@ def test_the_default_threshold_tells_intertitles_from_signs(
         assert sub is not None and sub.status is status
     finally:
         state.close()
+
+
+# --- measured densities are remembered ----------------------------------------------------------
+
+
+def _forced_film(size: int = 6 * GIB) -> dict[str, MediaInfoRule]:
+    return {"Signs Only.mkv": lambda p: _with(p, _sub(3, forced=True), size=size)}
+
+
+def test_an_unchanged_track_is_not_measured_again(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _touch(settings.library_root / "Signs Only.mkv")
+    first = FakeDensity({3: 400.0})
+    before, state = _survey(settings, _forced_film(), first)
+    again = FakeDensity({3: 1.0})  # would change the outcome if it were asked
+    after, _ = _survey(settings, _forced_film(), again, state=state)
+    assert len(first.calls) == 1
+    assert again.calls == []
+    assert after.counts == before.counts
+    (row,) = _csv_rows(after.csv_path)
+    assert row["english_subtitle"] == "reclassified"
+
+
+def test_a_changed_file_is_measured_again(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _touch(settings.library_root / "Signs Only.mkv")
+    _, state = _survey(settings, _forced_film(), FakeDensity({3: 400.0}))
+    again = FakeDensity({3: 400.0})
+    _survey(settings, _forced_film(size=5 * GIB), again, state=state)
+    assert len(again.calls) == 1
+
+
+def test_a_failed_measurement_is_not_remembered(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _touch(settings.library_root / "Signs Only.mkv")
+    _, state = _survey(settings, _forced_film(), FakeDensity())  # 0.0: nothing usable came out
+    again = FakeDensity({3: 400.0})
+    _survey(settings, _forced_film(), again, state=state)
+    assert len(again.calls) == 1
+
+
+def test_a_remembered_density_is_judged_by_the_current_threshold(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _touch(settings.library_root / "Signs Only.mkv")
+    _, state = _survey(settings, _forced_film(), FakeDensity({3: 400.0}))
+    stricter = dataclasses.replace(settings, forced_full_cues_per_hour=500.0)
+    again = FakeDensity()
+    result, _ = _survey(stricter, _forced_film(), again, state=state)
+    (row,) = _csv_rows(result.csv_path)
+    assert again.calls == []
+    assert row["english_subtitle"] == "none"
