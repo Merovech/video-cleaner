@@ -290,7 +290,12 @@ starts over; that counts as one of its three attempts. A stop never counts as an
 
 An MP4 is first remuxed to MKV as a whole, which takes up to a minute or two and the size of the film
 in scratch: mkvmerge shifts the tracks of an MP4 depending on which of them it is given, and this
-way picture and sound come from the same file.
+way picture and sound come from the same file. An MP4 that was cut without encoding it again can
+hold a few seconds from before the cut that players skip. That part of the picture is left out, but
+mkvmerge keeps the sound of it.
+
+A paused film always comes first, so a run has to be long enough to get further with it: it copies
+the film, reads its frame times and checks the finished pieces before it encodes on.
 
 ### Reruns
 
@@ -308,11 +313,11 @@ the file goes back to the status survey gave it (pending for an encode or remux)
 A file that makes a run fail (a tool error or an I/O error on that file) is retried by the next
 run; after the third such failure it is flagged instead, with the last error in its note.
 `plan --retry` also resets that count. What was encoded before an I/O error is kept. After a tool
-error it is kept once; if a tool fails on the film again, it starts over, because the pieces may be
-what the tool cannot cope with. Stop conditions that are not the file's fault (scratch full, a tool
+error it is kept if that was the film's first failure; otherwise the film starts over, because the
+pieces may be what the tool cannot cope with. Stop conditions that are not the file's fault (scratch full, a tool
 not found, the library or the manifest unreachable) do not count; if a film was in the middle of its
 encode, it is paused and keeps what it has. If scratch is too full for it twice in a row without any
-progress, the other films come first.
+progress, the films that were not started yet come first.
 
 ## Subtitles
 
