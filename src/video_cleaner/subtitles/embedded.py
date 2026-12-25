@@ -53,6 +53,15 @@ class EmbeddedResult:
     reclassified: tuple[int, ...] = ()
 
 
+@dataclass(frozen=True)
+class CueDensity:
+    """A measured track. *settled*: this is what the file contains; otherwise the attempt had a
+    problem (a read error, a timeout) and another one may give a different answer."""
+
+    per_hour: float
+    settled: bool
+
+
 def is_english(language: str) -> bool:
     """Whether a language tag means English ("und", the undetermined tag, does not)."""
     return language.strip().lower() in _ENGLISH_TAGS
@@ -153,20 +162,23 @@ def measure_cue_density(
     max_bytes: int = Settings.subtitle_max_bytes,
     min_cues: int = 1,
     timeout_s: float = DENSITY_TIMEOUT_S,
-) -> float:
+) -> CueDensity:
     """Cues per hour of subtitle track *stream* in *path*, by extracting it as SRT.
 
-    Returns 0.0 when nothing usable comes out: ffmpeg fails or does not finish within
+    It is 0.0 when nothing usable comes out: ffmpeg fails or does not finish within
     *timeout_s* (it is stopped), the text is rejected (too large, empty, not a subtitle), or
     *duration_s* is not positive. A missing ffmpeg still raises
     `ToolNotFound`. A caller should log a 0.0 it did not expect (the survey does).
+
+    ffmpeg exits 0 even when a read error ends the file early, which leaves an undercount; it
+    does say so on stderr. A result is therefore *settled* only when ffmpeg reported nothing.
 
     Limitation: `run_tool` keeps only the last ~1 MB of stdout, so a track whose SRT text is
     larger than that is cut to its tail before it is parsed; its cue count, and so its density,
     is then an undercount (cues are counted over the full *duration_s*).
     """
     if not duration_s > 0:  # also true for NaN
-        return 0.0
+        return CueDensity(0.0, settled=True)
     cmd = [
         str(tools.ffmpeg),
         *flatten(
@@ -189,18 +201,21 @@ def measure_cue_density(
         result = run_tool(cmd, label=label, reporter=reporter, check=False, timeout_s=timeout_s)
     except ToolTimedOut as exc:
         _log.warning("%s: %s", label, exc)
-        return 0.0
+        return CueDensity(0.0, settled=False)
     except ToolOutputError as exc:
         _log.warning("%s: output handling failed: %s", label, exc)
-        return 0.0
+        return CueDensity(0.0, settled=False)
     if result.returncode != 0:
         _log.warning("%s: ffmpeg exited with code %d", label, result.returncode)
-        return 0.0
+        return CueDensity(0.0, settled=False)
+    settled = not result.stderr_tail.strip()
+    if not settled:
+        _log.warning("%s: ffmpeg reported errors; measured again later", label)
     try:
         subtitle = normalise_subtitle(
             result.stdout.encode("utf-8"), max_bytes=max_bytes, min_cues=min_cues
         )
     except SubtitleRejected as exc:
         _log.warning("%s: extracted text rejected: %s", label, exc)
-        return 0.0
-    return cues_per_hour(subtitle.cues, duration_s)
+        return CueDensity(0.0, settled)
+    return CueDensity(cues_per_hour(subtitle.cues, duration_s), settled)

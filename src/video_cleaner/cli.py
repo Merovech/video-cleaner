@@ -12,16 +12,16 @@ from typing import Annotated, NoReturn
 
 import typer
 
+from video_cleaner import attended, logarchive, planning, power
 from video_cleaner import calibrate as _calibrate
 from video_cleaner import credentials as _credentials
 from video_cleaner import doctor as doctor_mod
-from video_cleaner import logarchive, planning, power
 from video_cleaner import runner as _runner
+from video_cleaner import start as _start
 from video_cleaner import survey as _survey
 from video_cleaner.config import ConfigError, Settings, default_config_path, load_settings
-from video_cleaner.consolefmt import Level, encodable, print_tagged
+from video_cleaner.consolefmt import Level, counted, encodable, gib, print_tagged
 from video_cleaner.decide import Action
-from video_cleaner.encode import X265_CRF_MAX
 from video_cleaner.instancelock import AlreadyRunning, instance_lock, subs_lock_path_for
 from video_cleaner.logging_setup import register_secrets, setup_logging
 from video_cleaner.manifest import ManifestError, read_manifest
@@ -33,19 +33,10 @@ from video_cleaner.progress import (
     make_reporter,
 )
 from video_cleaner.state import State, StateError, SubtitleStatus
-from video_cleaner.subtitles import align as _align
 from video_cleaner.subtitles import job as _job
-from video_cleaner.subtitles import speech as _speech
-from video_cleaner.subtitles.local import index_local_folders
+from video_cleaner.subtitles import lookup as _lookup
 from video_cleaner.subtitles.models import QuotaInfo
-from video_cleaner.subtitles.opensubtitles import (
-    ApiEndpoint,
-    AuthError,
-    OpenSubtitlesClient,
-    UrllibTransport,
-)
 from video_cleaner.subtitles.quota import format_utc
-from video_cleaner.subtitles.resolve import ResolveContext
 from video_cleaner.tools import ToolNotFound, Tools, locate_tools
 
 app = typer.Typer(
@@ -89,6 +80,16 @@ ProgressOption = Annotated[
         help="Progress display: auto (live bar on a terminal, plain lines otherwise), "
         "rich (always the live bar) or plain (always plain lines).",
     ),
+]
+UntilOption = Annotated[
+    str | None,
+    typer.Option("--until", help="Start no new file after this time of day (HH:MM)."),
+]
+MaxHoursOption = Annotated[
+    float | None, typer.Option("--max-hours", help="Start no new file after N hours.")
+]
+OnlyOption = Annotated[
+    Path | None, typer.Option("--path", help="Only process this file or folder.")
 ]
 LogFileOption = Annotated[
     Path | None,
@@ -184,16 +185,12 @@ def _say(text: str = "") -> None:
     typer.echo(encodable(text, sys.stdout))
 
 
-def _gib(n: int) -> str:
-    return f"{n / 1024**3:.1f} GiB"
-
-
 def _print_survey_summary(root: Path, result: _survey.SurveyResult) -> None:
     files = sum(result.counts.values())
-    _say(f"Survey of {root}: {files} files, {_gib(result.total_bytes)}")
+    _say(f"Survey of {root}: {files} files, {gib(result.total_bytes)}")
     for action in Action:
         _say(f"  {action.value:<12} {result.counts.get(action, 0)}")
-    _say(f"Estimated saving: {_gib(result.est_saving_bytes)} (placeholder until calibration)")
+    _say(f"Estimated saving: {gib(result.est_saving_bytes)} (placeholder until calibration)")
     _say(
         f"Flagged: {result.counts.get(Action.FLAG, 0)} "
         f"(unprobeable: {len(result.unprobeable)}, "
@@ -273,10 +270,10 @@ HASH_PREFIX = 12
 
 
 def _print_plan_summary(report: planning.PlanReport, csv_path: Path, digest: str) -> None:
-    _say(f"Plan: {len(report.rows)} files, {_gib(report.total_bytes)}")
+    _say(f"Plan: {len(report.rows)} files, {gib(report.total_bytes)}")
     for action in Action:
         _say(f"  {action.value:<12} {report.counts.get(action.value, 0)}")
-    _say(f"Estimated saving still to do: {_gib(report.est_saving_bytes)}")
+    _say(f"Estimated saving still to do: {gib(report.est_saving_bytes)}")
     _say(f"Multi-part groups: {len(report.groups)}")
     for group in report.groups:
         _say(f"  {group.output_name} ({group.action}): {', '.join(p.name for p in group.parts)}")
@@ -340,7 +337,7 @@ def plan(
                     )
                 if not report.rows:
                     _fail("the plan is empty: run `survey` first")
-                state.acknowledge_plan(current)
+                planning.accept_plan(state, report)
                 _say(f"Plan acknowledged: {current}")
                 return
             digest = planning.write_plan_report(report, csv_path)
@@ -355,19 +352,9 @@ def _approve_calibration(
 ) -> None:
     if vmaf_target is None or crf_max is None:
         _fail("--approve needs both --vmaf-target and --crf-max")
-    low, high = _calibrate.VMAF_TARGET_RANGE
-    if not low <= vmaf_target <= high:
-        _fail(f"--vmaf-target must be between {low:g} and {high:g}, got {vmaf_target}")
-    if vmaf_target < settings.guard_mean_floor:
-        _fail(
-            f"--vmaf-target {vmaf_target:g} is below guard_mean_floor "
-            f"{settings.guard_mean_floor:g}: the quality guard would reject every encode"
-        )
-    if not settings.crf_min <= crf_max <= X265_CRF_MAX:
-        _fail(
-            f"--crf-max must be between crf_min ({settings.crf_min}) and "
-            f"{X265_CRF_MAX}, got {crf_max}"
-        )
+    problem = _calibrate.approval_problem(settings, vmaf_target, crf_max)
+    if problem:
+        _fail(problem)
     _require_state(settings)  # never creates an empty database
     try:
         with State.open(settings.state_db) as state:
@@ -448,11 +435,13 @@ def calibrate(
     _say("Approve with `video-cleaner calibrate --approve --vmaf-target X --crf-max Y`.")
 
 
-def _print_run_summary(summary: _runner.RunSummary) -> None:
+def _print_run_summary(
+    summary: _runner.RunSummary, changed_hint: str = "run `plan`, review it, then `plan --ack`"
+) -> None:
     print_tagged(
         Level.INFO,
         f"Run: completed {summary.completed}, left alone {summary.left_alone}, "
-        f"flagged {summary.flagged}, retry {summary.retry}; saved {_gib(summary.bytes_saved)}",
+        f"flagged {summary.flagged}, retry {summary.retry}; saved {gib(summary.bytes_saved)}",
     )
     if summary.stop_reason:
         print_tagged(Level.WARN, f"Run stopped: {summary.stop_reason}")
@@ -464,30 +453,23 @@ def _print_run_summary(summary: _runner.RunSummary) -> None:
         n = summary.changed_since_start
         print_tagged(
             Level.WARN,
-            f"{n} {'file' if n == 1 else 'files'} changed after the run started (a subtitle was "
-            "found or the plan was updated): run `plan`, review it, then `plan --ack`",
+            f"{counted(n, 'file')} changed after the run started (a subtitle was "
+            f"found or the plan was updated): {changed_hint}",
         )
     if summary.waiting_on_subtitles:
         n = summary.waiting_on_subtitles
         print_tagged(
             Level.INFO,
-            f"{n} {'file' if n == 1 else 'files'} waiting on subtitles were skipped "
+            f"{counted(n, 'file')} waiting on subtitles skipped "
             "(`run --include-unresolved` runs them without one)",
         )
 
 
 @app.command()
 def run(
-    until: Annotated[
-        str | None,
-        typer.Option("--until", help="Start no new file after this time of day (HH:MM)."),
-    ] = None,
-    max_hours: Annotated[
-        float | None, typer.Option("--max-hours", help="Start no new file after N hours.")
-    ] = None,
-    path: Annotated[
-        Path | None, typer.Option("--path", help="Only process this file or folder.")
-    ] = None,
+    until: UntilOption = None,
+    max_hours: MaxHoursOption = None,
+    path: OnlyOption = None,
     include_unresolved: Annotated[
         bool,
         typer.Option(
@@ -544,7 +526,112 @@ def run(
         raise typer.Exit(code=1)
 
 
+def _has_terminal() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+class _AtTheTerminal:
+    """The calibration questions of `start`, for whoever is at the terminal (`_start.Person`)."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+
+    def is_there(self, within_s: float) -> bool:
+        print_tagged(
+            Level.WARN,
+            "a calibration has to be approved before anything is encoded: press Enter within "
+            f"{within_s:.0f} seconds to do that now",
+        )
+        return attended.wait_for_enter(within_s)
+
+    def approve(self, table: str) -> tuple[float, int] | None:
+        settings = self._settings
+        _say(table)
+        _say(f"Side-by-side clips: {settings.completed_dir / _calibrate.CLIPS_FOLDER}")
+        try:
+            while True:
+                vmaf_target = typer.prompt("VMAF target", type=float, default=settings.vmaf_target)
+                crf_max = typer.prompt(
+                    "Highest CRF a run may use", type=int, default=settings.crf_max
+                )
+                problem = _calibrate.approval_problem(settings, vmaf_target, crf_max)
+                if not problem:
+                    break
+                print_tagged(Level.WARN, problem)
+            approved = typer.confirm("Use these values for every run?")
+        except typer.Abort:  # Ctrl+C at a prompt
+            raise KeyboardInterrupt from None
+        return (vmaf_target, crf_max) if approved else None
+
+
+@app.command()
+def start(
+    until: UntilOption = None,
+    max_hours: MaxHoursOption = None,
+    path: OnlyOption = None,
+    config: ConfigOption = None,
+    verbose: VerboseOption = 0,
+    quiet: QuietOption = False,
+    log_file: LogFileOption = None,
+    progress: ProgressOption = ProgressMode.AUTO,
+) -> None:
+    """Do everything: survey, look up subtitles, accept the plan, encode. Carries on where the
+    last start stopped."""
+    settings = _load_outside_library(config)
+    try:
+        deadline = _runner.deadline_from(until, max_hours, datetime.now())
+    except ValueError as exc:
+        _fail(str(exc))
+    log_path = _logging(settings, verbose, quiet, log_file)
+    tools = _tools()
+    with _open_reporter(settings, progress) as reporter, power.keep_awake():
+        try:
+            done = _start.run_start(
+                settings,
+                tools,
+                reporter,
+                deadline=deadline,
+                only=path,
+                current_log=log_path,
+                person=_AtTheTerminal(settings) if _has_terminal() else None,
+            )
+        except _start.StartFailed as exc:
+            print_tagged(Level.FAIL, str(exc), stderr=True)
+            raise typer.Exit(code=1) from None
+        except (
+            _survey.SurveyError,
+            _calibrate.CalibrationError,
+            _runner.CalibrationNotApproved,
+            _runner.PlanNotAcknowledged,
+            _runner.RunRefused,
+            AlreadyRunning,
+            StateError,
+            ToolNotFound,
+            sqlite3.Error,
+        ) as exc:
+            _fail(str(exc))
+        except KeyboardInterrupt:
+            print_tagged(
+                Level.WARN, "interrupted; run `start` again to carry on from here", stderr=True
+            )
+            raise typer.Exit(code=EXIT_INTERRUPTED) from None
+    if done.run is None:
+        print_tagged(Level.INFO, f"Stopped: {_start.STOPPED_IN_SURVEY}")
+    else:
+        _print_run_summary(done.run, changed_hint="the next `start` takes them")
+    print_tagged(Level.INFO, done.queue)
+    print_tagged(Level.INFO, f"Log: {log_path}")
+    if done.run is not None and done.run.stop_reason:
+        raise typer.Exit(code=1)
+
+
 LAST_EVENTS = 10
+
+
+def _local_time(line: str) -> str:
+    """*line* (an ISO timestamp, then words) with the time as the clock on the wall shows it."""
+    when, _, words = line.partition(" ")
+    return f"{datetime.fromisoformat(when).astimezone():%Y-%m-%d %H:%M}, {words}"
 
 
 @app.command()
@@ -562,8 +649,12 @@ def status(config: ConfigOption = None) -> None:
             current = planning.plan_hash(plan)
             calibration = state.calibration()
             events = state.events(LAST_EVENTS)
+            last_run = state.last_run()
+            queue = planning.queue_line(state)
     except StateError as exc:
         _fail(str(exc))
+    _say(f"Last run: {'none yet' if last_run is None else _local_time(last_run)}")
+    _say(queue)
     _say(f"Files: {sum(counts.values())} (stale history left out)")
     for st, n in counts.items():
         _say(f"  {st.value:<12} {n}")
@@ -587,7 +678,7 @@ def status(config: ConfigOption = None) -> None:
 
 def _print_results(results: planning.ResultsReport, csv_path: Path) -> None:
     _say(f"Completed: {len(results.entries)}")
-    _say(f"Saved: {_gib(results.bytes_saved)}")
+    _say(f"Saved: {gib(results.bytes_saved)}")
     _say(f"Subtitles added: {sum(1 for e in results.entries if e.subtitle)}")
     if results.unchanged:
         tally = {v: results.unchanged.count(v) for v in planning.UNCHANGED_VERDICTS}
@@ -724,98 +815,9 @@ def auth(
 # --- subs: subtitle lookups ------------------------------------------------------------------
 
 
-def _opensubtitles_client(settings: Settings, reporter: Reporter) -> OpenSubtitlesClient | None:
-    """The OpenSubtitles client, or None (with a notice) when no credentials are stored.
-
-    An unreadable credential store or a key that cannot be sent exits 2; the message names the
-    kind of error, never a value.
-    """
-    try:
-        store = _credentials.open_store()
-        creds = _credentials.load_credentials(store)
-    except _credentials.CredentialError as exc:
-        _fail(f"credentials: {exc}")
-    except Exception as exc:  # the store's own error type; its text could hold a value
-        _fail(f"credentials: {type(exc).__name__}")
-    if creds is None:
-        print_tagged(
-            Level.INFO,
-            "no OpenSubtitles credentials: sidecar and local folders only; run `auth` to add them",
-        )
-        return None
-    try:
-        return OpenSubtitlesClient(
-            creds,
-            store,
-            UrllibTransport(domain=settings.opensubtitles_domain),
-            reporter,
-            endpoint=ApiEndpoint.from_settings(settings),
-        )
-    except AuthError as exc:
-        _fail(f"credentials: {exc}")
-
-
-def _require_aligner() -> None:
-    """Exit 2 unless ffsubsync and the speech detector start. Every candidate, sidecar and local
-    ones too, is aligned and checked with them, so a broken one is found before any film's audio
-    is read or any OpenSubtitles download is spent."""
-    _require_started("ffsubsync", _align.probe_ffsubsync(), " (or `uv pip install ffsubsync`)")
-    _require_started("speech detector", _speech.probe_detector())
-
-
-def _require_started(name: str, result: _align.ProbeResult, other_fix: str = "") -> None:
-    """Exit 2 unless the probe of *name* passed; a timeout gets no install hint."""
-    if result.ok:
-        return
-    hint = "" if result.timed_out else f"; run `uv sync`{other_fix}"
-    _fail(f"{name} is not usable ({result.detail}){hint}; nothing was looked up")
-
-
-def _resolve_subtitles(
-    settings: Settings,
-    tools: Tools,
-    reporter: Reporter,
-    *,
-    limit: int | None,
-    deadline: datetime | None,
-    only: Path | None,
-) -> tuple[_job.JobSummary, str, bool]:
-    """Run the subtitle job under its own lock (a `run` may be active beside it); the summary,
-    the line about the wanted subtitles a run has already dealt with ("" for none) and whether
-    the plan (`planning.plan_hash`) differs from what it was before the job."""
-    with (
-        instance_lock(subs_lock_path_for(settings.state_db)),
-        State.open(settings.state_db) as state,
-    ):
-        client = _opensubtitles_client(settings, reporter)
-        local_index = index_local_folders(
-            settings.local_subtitle_dirs, max_bytes=settings.subtitle_max_bytes
-        )
-        if settings.local_subtitle_dirs:
-            print_tagged(Level.INFO, f"local subtitle folders: {len(local_index)} files indexed")
-        ctx = ResolveContext(
-            settings=settings,
-            tools=tools,
-            reporter=reporter,
-            local_index=local_index,
-            client=client,
-        )
-        before = planning.plan_hash(planning.build_plan(state))
-        summary = _job.run_resolve_job(
-            settings, state, ctx, limit=limit, deadline=deadline, only=only
-        )
-        changed = planning.plan_hash(planning.build_plan(state)) != before
-        return summary, _job.held_back_line(state), changed
-
-
-def _print_subs_summary(
-    summary: _job.JobSummary, held_back: str = "", plan_changed: bool = False
-) -> None:
-    print_tagged(
-        Level.INFO,
-        f"Subtitles: found {summary.resolved_found}, unavailable {summary.unavailable}, "
-        f"deferred {summary.deferred_quota} (allowance), skipped {summary.skipped}",
-    )
+def _print_subs_summary(done: _lookup.LookupResult) -> None:
+    summary = done.summary
+    print_tagged(Level.INFO, summary.describe())
     reason = summary.stopped_reason
     if not reason:
         print_tagged(Level.OK, "Finished: every wanted subtitle was looked up")
@@ -823,9 +825,9 @@ def _print_subs_summary(
         print_tagged(Level.WARN, f"Stopped: {reason}")
     else:
         print_tagged(Level.INFO, f"Stopped: {reason}")
-    if held_back:
-        print_tagged(Level.INFO, held_back)
-    if plan_changed:
+    if done.held_back:
+        print_tagged(Level.INFO, done.held_back)
+    if done.plan_changed:
         print_tagged(
             Level.INFO,
             "The plan changed: run `plan`, review it, then `plan --ack` before the next `run`",
@@ -837,10 +839,7 @@ def subs_resolve(
     limit: Annotated[
         int | None, typer.Option("--limit", help="Look up at most N files this time.")
     ] = None,
-    until: Annotated[
-        str | None,
-        typer.Option("--until", help="Start no new file after this time of day (HH:MM)."),
-    ] = None,
+    until: UntilOption = None,
     path: Annotated[Path | None, typer.Option("--path", help="Only this file or folder.")] = None,
     config: ConfigOption = None,
     verbose: VerboseOption = 0,
@@ -859,23 +858,37 @@ def subs_resolve(
         _fail(str(exc))
     _logging(settings, verbose, quiet, log_file)
     tools = _tools()
-    _require_aligner()
+    try:
+        _lookup.check_aligner()
+    except _lookup.LookupUnavailable as exc:
+        _fail(str(exc))
     with _open_reporter(settings, progress) as reporter, power.keep_awake():
         try:
-            summary, held_back, plan_changed = _resolve_subtitles(
-                settings, tools, reporter, limit=limit, deadline=deadline, only=path
-            )
-        except (AlreadyRunning, StateError, ToolNotFound, sqlite3.Error) as exc:
+            # Its own lock: a `run` may be active beside it.
+            with (
+                instance_lock(subs_lock_path_for(settings.state_db)),
+                State.open(settings.state_db) as state,
+            ):
+                done = _lookup.look_up(
+                    settings, tools, state, reporter, limit=limit, deadline=deadline, only=path
+                )
+        except (
+            _lookup.LookupUnavailable,
+            AlreadyRunning,
+            StateError,
+            ToolNotFound,
+            sqlite3.Error,
+        ) as exc:
             _fail(str(exc))
         except KeyboardInterrupt:
             print_tagged(
                 Level.WARN, "subtitle lookup interrupted; what was stored stays", stderr=True
             )
             raise typer.Exit(code=EXIT_INTERRUPTED) from None
-    _print_subs_summary(summary, held_back, plan_changed)
-    if summary.stopped_reason == _job.INTERRUPTED:
+    _print_subs_summary(done)
+    if done.summary.stopped_reason == _job.INTERRUPTED:
         raise typer.Exit(code=EXIT_INTERRUPTED)
-    if _job.is_failure(summary.stopped_reason):
+    if _job.is_failure(done.summary.stopped_reason):
         raise typer.Exit(code=1)
 
 

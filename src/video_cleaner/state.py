@@ -18,7 +18,7 @@ import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
@@ -27,7 +27,7 @@ from typing import Any
 from video_cleaner.probe import MediaInfo
 from video_cleaner.subtitles.models import QuotaInfo
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _log = logging.getLogger("video_cleaner.state")
 _BUSY_TIMEOUT_S = 30.0
 # A real tried_ids list is a handful of ids; anything past this is damage, not a record.
@@ -125,6 +125,20 @@ CREATE TABLE IF NOT EXISTS subtitles (
 )
 """
 _SUBTITLES_INDEX = "CREATE INDEX IF NOT EXISTS subtitles_status ON subtitles (status)"
+# Cues per hour of a forced subtitle track, keyed on the file version and the stream index.
+# Measuring one reads the whole file over the network, so survey does it once per version;
+# only a doubtful measurement expires.
+_DENSITIES_TABLE = """
+CREATE TABLE IF NOT EXISTS cue_densities (
+    path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime REAL NOT NULL,
+    stream INTEGER NOT NULL,
+    density REAL NOT NULL,
+    expires TEXT,
+    PRIMARY KEY (path, size, mtime, stream)
+)
+"""
 
 _SCHEMA = (
     """
@@ -157,9 +171,13 @@ CREATE TABLE IF NOT EXISTS events (
     + ";\n"
     + _SUBTITLES_INDEX
     + ";\n"
+    + _DENSITIES_TABLE
+    + ";\n"
 )
 
 _PLAN_HASH_KEY = "plan_ack_hash"
+_PLAN_ACCEPTED_KEY = "plan_ack_content"
+_LAST_RUN_KEY = "last_run"
 _QUOTA_REMAINING_KEY = "subtitle_quota_remaining"
 _QUOTA_RESET_KEY = "subtitle_quota_reset_at"
 _CALIBRATION_KEY = "calibration"
@@ -175,6 +193,7 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     2: ("ALTER TABLE files ADD COLUMN movie_hash TEXT",),
     3: ("ALTER TABLE files ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",),
     4: (_SUBTITLES_TABLE, _SUBTITLES_INDEX),
+    5: (_DENSITIES_TABLE,),
 }
 # Outcomes that never replace a FOUND record.
 _NEVER_OVER_FOUND = frozenset(
@@ -765,6 +784,43 @@ class State:
             result[SubtitleStatus(status)] = int(n)
         return result
 
+    def cue_density(self, path: Path, size: int, mtime: float, stream: int) -> float | None:
+        """The remembered cues per hour of subtitle *stream* of exactly this file version; None
+        when there is none or it has expired."""
+        key = _key(path)
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT density FROM cue_densities "
+                "WHERE path = ? AND size = ? AND mtime = ? AND stream = ? "
+                "AND (expires IS NULL OR expires > ?)",
+                (key, size, mtime, stream, _now()),
+            ).fetchone()
+        return None if row is None else float(row[0])
+
+    def set_cue_density(
+        self,
+        path: Path,
+        size: int,
+        mtime: float,
+        stream: int,
+        density: float,
+        *,
+        valid_for: timedelta | None = None,
+    ) -> None:
+        """Remember a measured density (see `cue_density`), replacing an earlier one; for good,
+        or only for *valid_for*."""
+        key = _key(path)
+        expires = None
+        if valid_for is not None:
+            expires = (datetime.now(UTC) + valid_for).isoformat(timespec="seconds")
+        with self._tx(write=True) as conn:
+            conn.execute(
+                "INSERT INTO cue_densities (path, size, mtime, stream, density, expires) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(path, size, mtime, stream) "
+                "DO UPDATE SET density = excluded.density, expires = excluded.expires",
+                (key, size, mtime, stream, density, expires),
+            )
+
     def reset_subtitle(self, path: Path, size: int, mtime: float) -> None:
         """Make an UNAVAILABLE or UNCLEAR record WANTED again, forgetting what was tried.
 
@@ -848,13 +904,29 @@ class State:
 
     # -- plan acknowledgement and events ----------------------------------------------------
 
-    def acknowledge_plan(self, plan_hash: str) -> None:
+    def acknowledge_plan(self, plan_hash: str, content: str = "") -> None:
+        """Record *plan_hash* as acknowledged, with *content*, what the plan said (see
+        `planning.accept_plan`); the two are stored together so they never disagree."""
         with self._tx(write=True) as conn:
             self._set_meta(conn, _PLAN_HASH_KEY, plan_hash)
+            self._set_meta(conn, _PLAN_ACCEPTED_KEY, content)
             self._event(conn, f"plan acknowledged: {plan_hash}")
 
     def plan_acknowledged(self) -> str | None:
         return self._meta(_PLAN_HASH_KEY)
+
+    def plan_content(self) -> str:
+        """The *content* given with the last `acknowledge_plan`, or "" for none."""
+        return self._meta(_PLAN_ACCEPTED_KEY) or ""
+
+    def record_last_run(self, how: str) -> None:
+        """Note (no event line) when and how the last run ended."""
+        with self._tx(write=True) as conn:
+            self._set_meta(conn, _LAST_RUN_KEY, f"{_now()} {how}")
+
+    def last_run(self) -> str | None:
+        """When and how the last run ended (an ISO timestamp, then words), or None if never."""
+        return self._meta(_LAST_RUN_KEY)
 
     def _meta(self, key: str) -> str | None:
         with self._tx() as conn:

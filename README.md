@@ -3,7 +3,10 @@
 A Python command-line tool that re-encodes a video library to HEVC (x265) to reclaim disk space,
 without ever modifying the source library.
 
-Status: early development. `doctor`, `survey`, `plan`, `calibrate`, `run`,
+`video-cleaner start --until 07:00` does everything in one go (survey, subtitle lookups, plan,
+encode) and carries on the next night where it stopped.
+
+Status: early development. `start`, `doctor`, `survey`, `plan`, `calibrate`, `run`,
 `status` and `report` work: `run` encodes with x265 at a per-file CRF found by a VMAF sample
 search and keeps an output only if it passes the VMAF guard and is at least 10% smaller.
 
@@ -12,8 +15,8 @@ retry` finds one for each (a sidecar file, your own subtitle folders, then OpenS
 aligned with ffsubsync to where the film's audio has speech and its timing checked against it;
 `auth` stores the OpenSubtitles credentials) and `run` adds it to the
 MKV as a new track. OpenSubtitles allows a limited number of downloads a day, so the lookups
-spread over days. See the [daily routine](docs/usage.md#daily-routine) for the order of the
-commands, and [docs/usage.md](docs/usage.md) for all commands, the run model, all settings and
+spread over days. See the [daily routine](docs/usage.md#daily-routine) for `start` and the
+single steps, and [docs/usage.md](docs/usage.md) for all commands, the run model, all settings and
 where logs go.
 
 ## Setup (Windows)

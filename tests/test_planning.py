@@ -514,3 +514,159 @@ def test_cli_log_file_under_the_library_is_refused(tmp_path: Path) -> None:
     assert result.exit_code == 2
     assert "library root" in result.output
     assert not target.exists()
+
+
+# --- the work queue ----------------------------------------------------------------------------
+
+
+def _want(state: State, path: Path, size: int) -> None:
+    state.ensure_wanted(path, size, MTIME, english_audio=True)
+
+
+def test_the_queue_is_pending_then_retry_each_by_expected_saving(state: State) -> None:
+    for name, est in (("a", 10), ("b", 30), ("c", 99), ("d", 20)):
+        _add(state, LIB / f"{name}.avi", "encode", ("x",), est=est)
+    state.set_status(LIB / "c.avi", Status.RETRY, "tool failed")
+    assert [r.path.stem for r in planning.work_queue(state)] == ["b", "d", "a", "c"]
+
+
+def test_the_queue_leaves_out_finished_flagged_and_subtitle_waiting_files(state: State) -> None:
+    _populate(state)
+    state.set_status(ENC, Status.COMPLETED)
+    _want(state, REMUX, 2000)
+    assert [r.path for r in planning.work_queue(state)] == [PT1]
+
+
+# --- accepting a plan ----------------------------------------------------------------------------
+
+
+def _accept(state: State) -> planning.PlanChanges:
+    return planning.accept_plan(state, build_plan(state))
+
+
+def test_accepting_a_plan_acknowledges_its_hash(state: State) -> None:
+    _populate(state)
+    _accept(state)
+    assert state.plan_acknowledged() == plan_hash(build_plan(state))
+
+
+def test_the_first_accepted_plan_is_described_by_its_totals(state: State) -> None:
+    _populate(state)
+    text = _accept(state).describe()
+    assert "2 encode, 1 remux, 1 leave_alone, 1 flag" in text
+
+
+def test_an_unchanged_plan_says_so(state: State) -> None:
+    _populate(state)
+    _accept(state)
+    changes = _accept(state)
+    assert not changes.changed
+    assert "unchanged" in changes.describe()
+
+
+def test_every_kind_of_change_is_described(state: State) -> None:
+    _populate(state)
+    _accept(state)
+    _add(state, LIB / "New (2020).avi", "encode", ("x",), est=5)
+    _add(state, ENC, "leave_alone", ("already hevc",), size=1500)  # replaced by the result
+    state.set_status(LEFT, Status.STALE)
+    state.set_subtitle(
+        SubtitleRecord(
+            REMUX, 2000, MTIME, SubtitleStatus.FOUND, cache_path=Path("c.srt"), sha256="ab"
+        )
+    )
+    changes = _accept(state)
+    assert changes.changed
+    text = changes.describe()
+    assert "1 new (1 encode)" in text
+    assert "1 gone" in text
+    assert "1 encode -> leave_alone" in text
+    assert "1 subtitle found" in text
+
+
+def test_a_new_multipart_join_is_named(state: State) -> None:
+    _add(state, ENC, "encode", ("x",))
+    _accept(state)
+    _add(state, PT1, "encode", ("x",), parts=(PT1, PT2))
+    _add(state, PT2, "leave_alone", ("part of group Kill Bill.mkv",))
+    assert "1 new join (Kill Bill.mkv)" in _accept(state).describe()
+
+
+def test_a_change_of_size_or_reason_alone_is_still_reported(state: State) -> None:
+    _add(state, ENC, "encode", ("x",), size=1000)
+    _accept(state)
+    _add(state, ENC, "encode", ("x",), size=1200)
+    changes = _accept(state)
+    assert changes.changed
+    assert "sizes or reasons only" in changes.describe()
+
+
+@pytest.mark.parametrize("stored", ["garbage", "[]", '{"a": 1}', '{"a": ["encode"]}'])
+def test_an_unreadable_accepted_plan_counts_as_none(state: State, stored: str) -> None:
+    _populate(state)
+    state.acknowledge_plan("old", stored)
+    text = _accept(state).describe()
+    assert "2 encode" in text
+
+
+def test_a_plan_acknowledged_by_an_older_version_is_described_by_its_totals(state: State) -> None:
+    _populate(state)
+    state.acknowledge_plan("hash of another plan")  # older versions stored the hash only
+    assert "2 encode" in _accept(state).describe()
+
+
+def test_plan_ack_stores_what_was_accepted(tmp_path: Path) -> None:
+    cfg = write_config(tmp_path)
+    db = tmp_path / "appdata" / "state.db"
+    with State.open(db) as state:
+        _populate(state)
+    for args in (["plan"], ["plan", "--ack"]):
+        assert CliRunner().invoke(app, [*args, "--config", str(cfg)]).exit_code == 0
+    with State.open(db) as state:
+        assert not _accept(state).changed
+
+
+def test_a_replaced_subtitle_is_described(state: State) -> None:
+    _add(state, REMUX, "remux", ("x",), size=2000)
+    for digest, provider in (("ab", "local"), ("cd", "opensubtitles")):
+        state.set_subtitle(
+            SubtitleRecord(
+                REMUX,
+                2000,
+                MTIME,
+                SubtitleStatus.FOUND,
+                provider=provider,
+                cache_path=Path("c.srt"),
+                sha256=digest,
+            )
+        )
+        changes = _accept(state)
+    assert "1 subtitle replaced" in changes.describe()
+
+
+def test_a_join_that_gains_a_part_is_a_new_join(state: State) -> None:
+    pt3 = LIB / "Kill Bill pt3.avi"
+    for parts in ((PT1, PT2), (PT1, PT2, pt3)):
+        _add(state, PT1, "encode", ("x",), parts=parts)
+        for member in parts[1:]:
+            _add(state, member, "leave_alone", ("part of group Kill Bill.mkv",))
+        changes = _accept(state)
+    assert "1 new join (Kill Bill.mkv)" in changes.describe()
+
+
+def test_the_first_accepted_plan_names_its_joins(state: State) -> None:
+    _populate(state)
+    assert "1 new join (Kill Bill.mkv)" in _accept(state).describe()
+
+
+def test_join_names_are_safe_to_print(state: State) -> None:
+    part1, part2 = LIB / "Kill\u202e Bill pt1.avi", LIB / "Kill\u202e Bill pt2.avi"
+    _add(state, part1, "encode", ("x",), parts=(part1, part2))
+    text = _accept(state).describe()
+    assert "new join" in text and "\u202e" not in text
+
+
+def test_an_interrupted_file_is_still_in_the_queue(state: State) -> None:
+    _add(state, ENC, "encode", ("x",), est=10)
+    state.set_status(ENC, Status.ENCODING)
+    assert planning.queue_line(state) == "Queue: 1 file left; next: Heat (1995).avi"

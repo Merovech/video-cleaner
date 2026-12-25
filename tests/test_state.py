@@ -725,8 +725,8 @@ def test_fresh_database_has_the_subtitle_table_at_the_current_version(tmp_path: 
     State.open(db).close()
     raw = sqlite3.connect(db)
     try:
-        assert SCHEMA_VERSION == 4
-        assert raw.execute("SELECT version FROM schema_version").fetchall() == [(4,)]
+        assert SCHEMA_VERSION == 5
+        assert raw.execute("SELECT version FROM schema_version").fetchall() == [(5,)]
         assert raw.execute("SELECT COUNT(*) FROM subtitles").fetchone() == (0,)
     finally:
         raw.close()
@@ -1304,3 +1304,55 @@ def test_set_quota_is_one_transaction(tmp_path: Path) -> None:
         assert state.quota() == QuotaInfo(remaining=9, reset_at=RESET)
     finally:
         state.close()
+
+
+# --- measured cue densities (schema 5) --------------------------------------------------------
+
+
+def test_a_cue_density_is_remembered_for_exactly_one_file_version_and_stream(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "s.db"
+    with State.open(db) as s:
+        assert s.cue_density(SUB_PATH, SIZE, MTIME, 3) is None
+        s.set_cue_density(SUB_PATH, SIZE, MTIME, 3, 412.5)
+    with State.open(db) as s:  # it survives a restart
+        assert s.cue_density(SUB_PATH, SIZE, MTIME, 3) == 412.5
+        assert s.cue_density(SUB_PATH, SIZE, MTIME, 4) is None
+        assert s.cue_density(SUB_PATH, SIZE + 1, MTIME, 3) is None
+        assert s.cue_density(SUB_PATH, SIZE, MTIME + 1, 3) is None
+
+
+def test_storing_a_cue_density_again_replaces_it(tmp_path: Path) -> None:
+    with State.open(tmp_path / "s.db") as s:
+        s.set_cue_density(SUB_PATH, SIZE, MTIME, 3, 10.0)
+        s.set_cue_density(SUB_PATH, SIZE, MTIME, 3, 20.0)
+        assert s.cue_density(SUB_PATH, SIZE, MTIME, 3) == 20.0
+
+
+def test_a_cue_density_can_be_valid_for_a_limited_time(tmp_path: Path) -> None:
+    with State.open(tmp_path / "s.db") as s:
+        s.set_cue_density(SUB_PATH, SIZE, MTIME, 3, 10.0, valid_for=timedelta(days=7))
+        assert s.cue_density(SUB_PATH, SIZE, MTIME, 3) == 10.0
+        s.set_cue_density(SUB_PATH, SIZE, MTIME, 3, 10.0, valid_for=timedelta(seconds=-1))
+        assert s.cue_density(SUB_PATH, SIZE, MTIME, 3) is None
+        s.set_cue_density(SUB_PATH, SIZE, MTIME, 3, 20.0)
+        assert s.cue_density(SUB_PATH, SIZE, MTIME, 3) == 20.0
+
+
+def test_version_4_database_migrates_without_losing_rows(tmp_path: Path) -> None:
+    db = tmp_path / "v4.db"
+    with State.open(db) as s:
+        upsert(s, make_info(), saving=42)
+        s.set_subtitle(sub_rec(SubtitleStatus.FOUND, provider="local"))
+        s.acknowledge_plan("abc")
+    raw = sqlite3.connect(db)
+    raw.executescript("DROP TABLE cue_densities; UPDATE schema_version SET version = 4;")
+    raw.close()
+    with State.open(db) as s:
+        rec = s.get(make_info().path)
+        assert rec is not None and rec.est_saving_bytes == 42
+        assert s.subtitle_counts()[SubtitleStatus.FOUND] == 1
+        assert s.plan_acknowledged() == "abc"
+        s.set_cue_density(SUB_PATH, SIZE, MTIME, 3, 1.0)
+        assert s.cue_density(SUB_PATH, SIZE, MTIME, 3) == 1.0
