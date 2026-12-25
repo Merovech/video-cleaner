@@ -640,3 +640,11 @@ def test_audio_channel_layout_is_recorded() -> None:
 def test_audio_channel_layout_defaults_to_empty_when_absent() -> None:
     info = parse_ffprobe(_audio_only_ffprobe({}), Path("/lib/movie.mkv"), SIZE, MTIME)
     assert [a.channel_layout for a in info.audio] == [""]
+
+
+@pytest.mark.parametrize(("raw", "want"), [("0.083000", 0.083), (None, 0.0), ("N/A", 0.0)])
+def test_the_start_of_the_file_is_recorded(raw: str | None, want: float) -> None:
+    data = _audio_only_ffprobe({})
+    if raw is not None:
+        data["format"]["start_time"] = raw
+    assert parse_ffprobe(data, Path("a.mkv"), 1, 1.0).start_s == want

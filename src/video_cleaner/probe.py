@@ -118,6 +118,9 @@ class MediaInfo:
     # Real video streams (not attached pictures) beyond `video`: alternate angles, untagged
     # mjpeg/png tracks. Decide flags them, since muxing a new video drops the source's videos.
     extra_video_streams: int = 0
+    # When the file starts, in seconds (0 when ffprobe did not report it). ffmpeg counts every
+    # time it is given, and every time it writes, from here.
+    start_s: float = 0.0
 
     @property
     def bitrate_kbps(self) -> float:
@@ -156,6 +159,14 @@ def _int_or_none(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _seconds_or_none(value: Any) -> float | None:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) else None
 
 
 def _parse_rate(value: Any) -> float:
@@ -297,6 +308,7 @@ def _build(data: Mapping[str, Any], path: Path, size: int, mtime: float) -> Medi
         cover_art=cover_art,
         format_bit_rate=_int_or_none(fmt.get("bit_rate")),
         extra_video_streams=extra_video,
+        start_s=_seconds_or_none(fmt.get("start_time")) or 0.0,
     )
 
 

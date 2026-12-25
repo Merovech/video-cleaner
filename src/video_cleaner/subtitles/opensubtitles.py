@@ -34,7 +34,7 @@ from datetime import UTC, datetime
 from http.client import HTTPMessage
 from typing import IO, Any, Literal, Protocol
 
-from video_cleaner import __version__
+from video_cleaner import __version__, stopping
 from video_cleaner.config import (
     DEFAULT_OPENSUBTITLES_API_HOST,
     DEFAULT_OPENSUBTITLES_API_PATH,
@@ -607,7 +607,7 @@ class OpenSubtitlesClient:
         reporter: Reporter,
         *,
         endpoint: ApiEndpoint | None = None,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] = stopping.sleep,
         now: Callable[[], datetime] = _utc_now,
     ) -> None:
         # Registered here, not left to `load_credentials`, so no code path can log them.
@@ -651,6 +651,7 @@ class OpenSubtitlesClient:
             params["query"] = title
             if year is not None:
                 params["year"] = str(year)
+        stopping.check()
         query = urllib.parse.urlencode(sorted(params.items()), quote_via=urllib.parse.quote_plus)
         resp = self._api("GET", "/subtitles", "OpenSubtitles search", query=query)
         if resp.status != 200:
@@ -667,6 +668,8 @@ class OpenSubtitlesClient:
         if max_bytes <= 0:
             raise ValueError("max_bytes must be positive")
         label = "OpenSubtitles download"
+        # Not checked again before the link is fetched: by then the download has been counted.
+        stopping.check()
         # The server counts the download when it gets this POST, so it is never repeated after
         # it may have arrived (counted=True).
         resp = self._api(

@@ -18,12 +18,14 @@ import errno
 import hashlib
 import logging
 import os
+import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from video_cleaner import stopping
 from video_cleaner.paths import is_under
 from video_cleaner.paths import name_key as _key
 from video_cleaner.progress import Progress, Reporter
@@ -197,9 +199,15 @@ def copy_with_progress(
 
     Raises `SourceChanged` if the source's size or mtime differs after the copy, `ScratchFull`
     if the destination volume is full, and re-raises anything else. On any error (including
-    KeyboardInterrupt) the partial file is removed and *dest* is never created or replaced.
+    KeyboardInterrupt and `StopRequested`, which is checked between chunks) the partial file is
+    removed and *dest* is never created or replaced.
     """
-    return _copy(src, dest, reporter, chunk, None)
+
+    def stop_time_has_come() -> bool:
+        stopping.check()  # raises; a foreground copy has no other reason to be cancelled
+        return False
+
+    return _copy(src, dest, reporter, chunk, stop_time_has_come)
 
 
 class ScratchManager:
@@ -208,7 +216,8 @@ class ScratchManager:
     ``reserve`` counts what is already promised (reservations, in memory) plus what is on disk
     under *root* (so leftovers from an earlier process count). Pass the file's final *path* to
     ``reserve`` so that the file and its ``.part`` are not counted a second time once they are
-    written; a reservation without a path is counted on top of whatever is on disk.
+    written (the path of a folder covers everything in it); a reservation without a path is
+    counted on top of whatever is on disk.
     """
 
     def __init__(self, root: Path, cap_bytes: int) -> None:
@@ -232,9 +241,16 @@ class ScratchManager:
         """Bytes of all files currently under the scratch root."""
         return sum(size for _, size in self._files())
 
-    def _committed(self) -> int:
-        covered = set(self._bound) | {key + _PART_SUFFIX for key in self._bound}
-        untracked = sum(size for key, size in self._files() if key not in covered)
+    def _committed(self, new: str | None) -> int:
+        """What is promised or on disk, without what is at *new* (about to be reserved)."""
+        keys = [*self._bound, *([] if new is None else [new])]
+        covered = {*keys, *(key + _PART_SUFFIX for key in keys)}
+        folders = tuple(key + os.sep for key in keys)
+        untracked = sum(
+            size
+            for key, size in self._files()
+            if key not in covered and not key.startswith(folders)
+        )
         return sum(self._bound.values()) + self._unbound + untracked
 
     def reserve(self, size: int, path: Path | None = None) -> bool:
@@ -245,7 +261,7 @@ class ScratchManager:
             key = _key(path) if path is not None else None
             if key is not None and key in self._bound:
                 raise ValueError(f"{path} is already reserved")
-            if self._committed() + size > self.cap_bytes:
+            if self._committed(key) + size > self.cap_bytes:
                 return False
             if key is None:
                 self._unbound += size
@@ -253,8 +269,15 @@ class ScratchManager:
                 self._bound[key] = size
             return True
 
+    def keep(self, path: Path) -> None:
+        """Free the reservation of *path* and leave it where it is, for a later run. From now
+        on it counts with its size on disk."""
+        with self._lock:
+            self._bound.pop(_key(path), None)
+
     def release(self, path: Path) -> None:
-        """Delete *path* (and its ``.part``; missing is fine) and free its reservation.
+        """Delete *path*, a file (and its ``.part``) or a folder, and free its reservation.
+        Missing is fine.
 
         Refuses anything outside the scratch root: this is the only place that deletes a
         caller-supplied path, and it must never reach the library.
@@ -268,7 +291,9 @@ class ScratchManager:
             except OSError:
                 size = 0
             # A failed delete propagates and keeps the reservation: the bytes are still there.
-            Path(path).unlink(missing_ok=True)
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            path.unlink(missing_ok=True)
             Path(path).with_name(Path(path).name + _PART_SUFFIX).unlink(missing_ok=True)
             if key in self._bound:
                 del self._bound[key]
@@ -285,10 +310,20 @@ class _Job:
         self.error: BaseException | None = None
 
 
-def _join(thread: threading.Thread, timeout: float | None = None) -> None:
-    """Join in short slices so Ctrl+C is still delivered on Windows."""
+def _never() -> None:
+    """A check that never ends the wait."""
+
+
+def _join(
+    thread: threading.Thread,
+    timeout: float | None = None,
+    check: Callable[[], None] = _never,
+) -> None:
+    """Join in short slices so Ctrl+C is still delivered on Windows. *check* is called between
+    them and ends the wait by raising."""
     deadline = None if timeout is None else _monotonic() + timeout
     while thread.is_alive():
+        check()
         if deadline is None:
             thread.join(_JOIN_POLL_S)
             continue
@@ -350,12 +385,16 @@ class Prefetcher:
                     _log.warning("could not clean up %s: %s", job.dest, cleanup_exc)
 
     def result(self) -> CopyResult:
-        """Wait for the prefetch and return its result, re-raising any error from the thread."""
+        """Wait for the prefetch and return its result, re-raising any error from the thread.
+
+        Raises `StopRequested` when the stop time comes first; the prefetch is then still in
+        flight, and `cancel` ends it.
+        """
         with self._lock:
             job = self._job
         if job is None or job.thread is None:
             raise RuntimeError("no prefetch has been started")
-        _join(job.thread)
+        _join(job.thread, check=stopping.check)
         with self._lock:
             if self._job is job:
                 self._job = None
@@ -373,13 +412,14 @@ class Prefetcher:
         The copy notices between chunks, so a read stalled on a dead NAS only stops when the
         read returns. With a *timeout* that expires first, the thread cleans up after itself
         when it does stop and the prefetch stays "in flight" until ``cancel`` is called again.
+        Without one the stop time ends the wait, with the same effect.
         """
         with self._lock:
             job = self._job
         if job is None or job.thread is None:
             return
         job.cancel.set()
-        _join(job.thread, timeout)
+        _join(job.thread, timeout, _never if timeout is not None else stopping.check)
         if job.thread.is_alive():
             return
         with self._lock:

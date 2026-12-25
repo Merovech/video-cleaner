@@ -47,6 +47,7 @@ from video_cleaner.state import (
     SubtitleRecord,
     SubtitleStatus,
 )
+from video_cleaner.stopping import StopRequested
 from video_cleaner.subtitles.cache import (
     cache_key,
     check_cache_dir,
@@ -326,6 +327,8 @@ class _Job:
         except KeyboardInterrupt:
             _log.warning("interrupted; what was stored stays")
             reason = INTERRUPTED
+        except StopRequested:
+            reason = DEADLINE_REACHED
         return self._summary(reason)
 
     def _summary(self, reason: str) -> JobSummary:

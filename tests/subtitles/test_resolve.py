@@ -9,13 +9,13 @@ import logging
 import os
 import re
 import shutil
-import subprocess
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from helpers import link_folder
 from resolve_fakes import (
     Case,
     FakeAligner,
@@ -565,13 +565,7 @@ def test_the_sweep_never_follows_a_junction(tmp_path: Path) -> None:
     target.mkdir()
     (target / "precious.txt").write_text("keep")
     link = cache / ".align-junction"
-    made = subprocess.run(  # noqa: S603 - fixed arguments, test paths
-        ["cmd", "/c", "mklink", "/J", str(link), str(target)],  # noqa: S607
-        capture_output=True,
-        check=False,
-    )
-    if made.returncode != 0:
-        pytest.skip("cannot create a junction here")
+    link_folder(link, target)
     assert sweep_align_workdirs(cache) == 0
     assert (target / "precious.txt").is_file()
 

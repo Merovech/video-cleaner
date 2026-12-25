@@ -19,10 +19,9 @@ from pathlib import Path
 
 from video_cleaner.atomicio import read_bytes_capped
 from video_cleaner.config import Settings
-from video_cleaner.paths import is_under
+from video_cleaner.paths import is_link_like, is_under
 from video_cleaner.state import SubtitleRecord
 from video_cleaner.subtitles.align import ALIGN_MARKER, WORK_PREFIX
-from video_cleaner.subtitles.local import is_link_like
 
 _log = logging.getLogger("video_cleaner.subtitles.cache")
 

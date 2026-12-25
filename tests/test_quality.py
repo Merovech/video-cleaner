@@ -355,3 +355,20 @@ def test_real_vmaf_pairs_frames_despite_matroska_timestamp_jitter(tmp_path: Path
         subprocess.run(cmd, check=True)  # noqa: S603 - fixed argument list
     score = vmaf_mean(tools, near_lossless, ref, tmp_path / "work", RecordingReporter())
     assert score > 97.0
+
+
+def test_a_log_that_cannot_be_removed_does_not_hide_why_it_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A virus scanner may still have the file open when Ctrl+C or the stop time comes."""
+
+    def interrupted(cmd: list[str], **kw: Any) -> ToolResult:
+        raise KeyboardInterrupt
+
+    def in_use(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(13, "in use", str(self))
+
+    monkeypatch.setattr(quality_module, "run_tool", interrupted)
+    monkeypatch.setattr(Path, "unlink", in_use)
+    with pytest.raises(KeyboardInterrupt):
+        vmaf_mean(TOOLS, Path("a.mkv"), Path("b.mkv"), tmp_path, RecordingReporter())

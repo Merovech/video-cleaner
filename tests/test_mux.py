@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from video_cleaner.mux import SubtitleInput, build_mux_cmd
+from video_cleaner.mux import NewVideo, SubtitleInput, build_mux_cmd
 from video_cleaner.tools import Tools
 
 MKVMERGE = Path("C:/Program Files/MKVToolNix/mkvmerge.exe")
@@ -18,7 +18,9 @@ def _tools() -> Tools:
 
 
 def test_mux_cmd_uses_new_video_and_source_without_video() -> None:
-    cmd = build_mux_cmd(_tools(), Path("out.mkv"), [Path("src.mkv")], Path("video.mkv"))
+    cmd = build_mux_cmd(
+        _tools(), Path("out.mkv"), [Path("src.mkv")], NewVideo((Path("video.mkv"),))
+    )
     assert cmd[0] == str(MKVMERGE)
     assert cmd[cmd.index("-o") + 1] == str(Path("out.mkv"))
     assert "--gui-mode" in cmd
@@ -29,7 +31,9 @@ def test_mux_cmd_uses_new_video_and_source_without_video() -> None:
 
 
 def test_mux_cmd_new_video_contributes_only_its_video_track() -> None:
-    cmd = build_mux_cmd(_tools(), Path("out.mkv"), [Path("src.mkv")], Path("video.mkv"))
+    cmd = build_mux_cmd(
+        _tools(), Path("out.mkv"), [Path("src.mkv")], NewVideo((Path("video.mkv"),))
+    )
     video_at = cmd.index(str(Path("video.mkv")))
     # mkvmerge options apply to the file that follows them
     assert cmd[video_at - 4 : video_at] == [
@@ -44,7 +48,9 @@ def test_mux_cmd_new_video_contributes_only_its_video_track() -> None:
 
 
 def test_mux_cmd_keeps_everything_else_from_the_source() -> None:
-    cmd = build_mux_cmd(_tools(), Path("out.mkv"), [Path("src.mkv")], Path("video.mkv"))
+    cmd = build_mux_cmd(
+        _tools(), Path("out.mkv"), [Path("src.mkv")], NewVideo((Path("video.mkv"),))
+    )
     after_source = cmd[cmd.index("--no-video") :]
     assert after_source == ["--no-video", str(Path("src.mkv"))]
     cmd = build_mux_cmd(_tools(), Path("out.mkv"), [Path("a.mkv"), Path("b.mkv")], None)
@@ -60,7 +66,9 @@ def test_mux_cmd_keeps_everything_else_from_the_source() -> None:
 
 
 def test_mux_cmd_with_new_video_exact() -> None:
-    cmd = build_mux_cmd(_tools(), Path("out.mkv"), [Path("src.mkv")], Path("video.mkv"))
+    cmd = build_mux_cmd(
+        _tools(), Path("out.mkv"), [Path("src.mkv")], NewVideo((Path("video.mkv"),))
+    )
     assert cmd == [
         str(MKVMERGE),
         "--gui-mode",
@@ -109,7 +117,7 @@ def test_mux_cmd_output_flags_precede_inputs() -> None:
 def test_mux_cmd_odd_paths_stay_single_arguments() -> None:
     src = Path("D:/scratch/The First Omen (2024).en.MX].mkv")
     out = Path("D:/out/a b.mkv")
-    cmd = build_mux_cmd(_tools(), out, [src], Path("D:/scratch/v [1].mkv"))
+    cmd = build_mux_cmd(_tools(), out, [src], NewVideo((Path("D:/scratch/v [1].mkv"),)))
     assert str(src) in cmd
     assert str(out) in cmd
     assert all(isinstance(part, str) for part in cmd)
@@ -119,12 +127,14 @@ def test_mux_cmd_needs_a_source() -> None:
     with pytest.raises(ValueError, match="source"):
         build_mux_cmd(_tools(), Path("out.mkv"), [], None)
     with pytest.raises(ValueError, match="source"):
-        build_mux_cmd(_tools(), Path("out.mkv"), [], Path("video.mkv"))
+        build_mux_cmd(_tools(), Path("out.mkv"), [], NewVideo((Path("video.mkv"),)))
 
 
 def test_mux_cmd_new_video_with_several_sources_is_refused() -> None:
     with pytest.raises(ValueError, match="new_video"):
-        build_mux_cmd(_tools(), Path("o.mkv"), [Path("a.mkv"), Path("b.mkv")], Path("v.mkv"))
+        build_mux_cmd(
+            _tools(), Path("o.mkv"), [Path("a.mkv"), Path("b.mkv")], NewVideo((Path("v.mkv"),))
+        )
 
 
 # --- subtitle ------------------------------------------------------------------------------
@@ -163,7 +173,9 @@ def test_mux_cmd_remux_with_subtitle_exact() -> None:
 
 
 def test_mux_cmd_new_video_with_subtitle_exact() -> None:
-    cmd = build_mux_cmd(_tools(), Path("out.mkv"), [Path("src.mkv")], Path("video.mkv"), _sub())
+    cmd = build_mux_cmd(
+        _tools(), Path("out.mkv"), [Path("src.mkv")], NewVideo((Path("video.mkv"),)), _sub()
+    )
     assert cmd == [
         str(MKVMERGE),
         "--gui-mode",
@@ -219,7 +231,9 @@ def test_mux_cmd_subtitle_title_stays_one_argument(title: str) -> None:
 
 
 def test_mux_cmd_subtitle_options_are_the_last_arguments_and_precede_their_file() -> None:
-    cmd = build_mux_cmd(_tools(), Path("out.mkv"), [Path("src.mkv")], Path("v.mkv"), _sub())
+    cmd = build_mux_cmd(
+        _tools(), Path("out.mkv"), [Path("src.mkv")], NewVideo((Path("v.mkv"),)), _sub()
+    )
     assert cmd[-1] == str(SRT)
     assert cmd.index("--language") < cmd.index(str(SRT))
     assert cmd.index(str(Path("src.mkv"))) < cmd.index("--language")
@@ -270,3 +284,36 @@ def test_subtitle_input_accepts_the_longest_title() -> None:
 def test_subtitle_input_is_frozen() -> None:
     with pytest.raises(dataclasses.FrozenInstanceError):
         _sub().title = "other"  # type: ignore[misc]
+
+
+# --- a new video made of pieces, or moved in time --------------------------------------------
+
+
+def test_mux_cmd_joins_the_pieces_with_the_given_frame_times() -> None:
+    folder = Path("work/pieces")
+    video = NewVideo((folder / "a.mkv", folder / "b.mkv", folder / "c.mkv"), folder / "t.txt")
+    cmd = build_mux_cmd(_tools(), Path("out.mkv"), [Path("src.mkv")], video)
+    assert cmd[cmd.index("--no-attachments") + 1 :] == [
+        "--timestamps",
+        "0:t.txt",
+        "a.mkv",
+        "+b.mkv",
+        "+c.mkv",
+        "--no-video",
+        "src.mkv",
+    ]
+    assert video.folder == folder  # the names are relative to it: Windows limits a command line
+
+
+def test_mux_cmd_moves_a_new_video_by_its_delay() -> None:
+    video = NewVideo((Path("video.mkv"),), delay_ms=83)
+    cmd = build_mux_cmd(_tools(), Path("out.mkv"), [Path("src.mkv")], video)
+    assert cmd[cmd.index("--no-attachments") + 1 :][:3] == ["--sync", "0:83", "video.mkv"]
+    assert video.folder is None
+
+
+def test_a_new_video_is_at_least_one_file_in_one_folder() -> None:
+    with pytest.raises(ValueError, match="at least one"):
+        NewVideo(())
+    with pytest.raises(ValueError, match="one folder"):
+        NewVideo((Path("a/1.mkv"), Path("b/2.mkv")))

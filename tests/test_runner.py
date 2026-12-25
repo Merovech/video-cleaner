@@ -27,8 +27,9 @@ from media import RecordingReporter as MediaReporter
 from media import make_clip, vmaf_tools
 from video_cleaner import cli as cli_module
 from video_cleaner import encode as encode_module
-from video_cleaner import logarchive
+from video_cleaner import logarchive, stopping
 from video_cleaner import paths as paths_module
+from video_cleaner import pieces as pieces_module
 from video_cleaner import probe as probe_module
 from video_cleaner import quality as quality_module
 from video_cleaner import runner as runner_module
@@ -41,7 +42,16 @@ from video_cleaner.encode import CrfSearchResult, EncodeError
 from video_cleaner.instancelock import AlreadyRunning, instance_lock, lock_path_for
 from video_cleaner.logging_setup import LOGGER_NAME
 from video_cleaner.manifest import ManifestEntry, ManifestError, read_manifest, write_manifest
-from video_cleaner.mux import SubtitleInput
+from video_cleaner.mux import NewVideo, SubtitleInput
+from video_cleaner.pieces import (
+    CHECKPOINT,
+    Checkpoint,
+    Encoded,
+    Frames,
+    NoMatch,
+    Run,
+    Timeline,
+)
 from video_cleaner.planning import build_plan, plan_hash
 from video_cleaner.probe import AudioStream, MediaInfo, ProbeError, SubtitleStream, VideoStream
 from video_cleaner.progress import Progress, Reporter
@@ -253,8 +263,17 @@ class Fakes:
         # the subtitle path and bytes each mux call was given, read at the time of the call
         self.staged: list[tuple[Path, bytes]] = []
         self.drop_subtitle = False  # a broken mux: accepts the subtitle, writes none
+        self.container = "matroska,webm"
+        # Encode in pieces, as a real MKV or MP4 is; without it every film is one pass.
+        self.pieces = False
+        self.no_match = False  # the pieces turn out not to be the source's frames
+        self.delay_s = 0.0
+        self.version = "ffmpeg version 1"
+        self.joint_scores: list[float] = [96.0]
+        self.straight: list[float] = [96.0]  # the same windows in an encode without a stop
 
     def _check(self, stage: str, path: Path) -> None:
+        stopping.check()  # as every real tool does
         rule = self.fail.get(stage)
         if rule is not None:
             exc = rule(path)
@@ -275,6 +294,8 @@ class Fakes:
         st = path.stat()
         duration = self.durations.get(str(path), 100.0)
         info = _info(path, st.st_size, st.st_mtime, duration, self.codec)
+        if path.parent.name == scratch_module.TOOL_FOLDER:  # a copy, not something muxed
+            info = dataclasses.replace(info, container=self.container)
         if self.transfer != "bt709" and info.video is not None:
             info = dataclasses.replace(
                 info, video=dataclasses.replace(info.video, transfer=self.transfer)
@@ -316,6 +337,49 @@ class Fakes:
         if self.clock is not None:
             self.clock.t += self.encode_advances
 
+    def timeline(
+        self, tools: Tools, info: MediaInfo, placed: MediaInfo, reporter: Reporter
+    ) -> Timeline:
+        if not self.pieces:
+            return Timeline(placed, None, reason="a test", delay_s=self.delay_s)
+        self.calls.append(("timeline", info.path, placed.path))
+        self._check("timeline", info.path)
+        times = tuple(i * 0.5 for i in range(200))
+        return Timeline(placed, Frames(times, 0.0), times, delay_s=self.delay_s)
+
+    def encode_pieces(
+        self,
+        tools: Tools,
+        info: MediaInfo,
+        line: Timeline,
+        saved: Checkpoint,
+        folder: Path,
+        settings: Settings,
+        reporter: Reporter,
+    ) -> Encoded:
+        """Three pieces per run. A stop comes when two are finished and the third is begun."""
+        self.calls.append(("encode_pieces", info.path, saved, folder))
+        if not saved.encoded:
+            kept = tuple(dataclasses.replace(run, pieces=2) for run in saved.runs)
+            run = Run(len(kept), 40 * len(kept), 20.0 * len(kept), None)
+            saved = dataclasses.replace(saved, runs=(*kept, run))
+            pieces_module.save(folder, saved)
+            for index in range(3):
+                run.piece(folder, index).write_bytes(b"v" * 10)
+            self._check("encode_pieces", info.path)
+            if self.no_match:
+                raise NoMatch("a frame is missing")
+            done = dataclasses.replace(run, pieces=3)
+            saved = dataclasses.replace(saved, runs=(*kept, done), encoded=True)
+            pieces_module.save(folder, saved)
+        files = [run.piece(folder, i) for run in saved.runs for i in range(run.pieces or 0)]
+        assert all(p.is_file() for p in files)
+        joints = tuple(run.seek_s for run in saved.runs[1:])
+        return Encoded(NewVideo(tuple(files), folder / "times.txt"), (0.0, 0.5), joints)
+
+    def ffmpeg_version(self, tools: Tools, reporter: Reporter) -> str:
+        return self.version
+
     def append_parts(
         self, tools: Tools, parts: Sequence[Path], output: Path, reporter: Reporter
     ) -> None:
@@ -328,7 +392,7 @@ class Fakes:
         self,
         tools: Tools,
         sources: Sequence[Path],
-        new_video: Path | None,
+        new_video: NewVideo | None,
         output: Path,
         reporter: Reporter,
         subtitle: SubtitleInput | None = None,
@@ -355,9 +419,28 @@ class Fakes:
         settings: Settings,
         workdir: Path,
         reporter: Reporter,
+        spans: Sequence[tuple[float, float]] | None = None,
     ) -> Sequence[float]:
+        if spans is not None:
+            self.calls.append(("joint_scores", source.path, output, list(spans)))
+            return (self.joint_scores * len(spans))[: len(spans)]
         self.calls.append(("window_scores", source.path, output))
+        self._check("window_scores", source.path)
         return self.scores
+
+    def straight_scores(
+        self,
+        tools: Tools,
+        source: MediaInfo,
+        crf: int,
+        settings: Settings,
+        workdir: Path,
+        reporter: Reporter,
+        spans: Sequence[tuple[float, float]],
+    ) -> Sequence[float]:
+        self.calls.append(("straight_scores", source.path, crf, list(spans)))
+        self._check("straight_scores", source.path)
+        return self.straight
 
     def _probe_encoded(self, path: Path, tools: Tools, reporter: Reporter) -> MediaInfo:
         """What the probe of an encoded output shows: 10-bit HEVC (like build_x265_cmd)."""
@@ -369,7 +452,9 @@ class Fakes:
     def verify(
         self, tools: Tools, original: MediaInfo, output: Path, reporter: Reporter, **kw: Any
     ) -> VerifyResult:
-        self.calls.append(("verify", original.path, output, kw))
+        self.calls.append(("verify", original.path, output, dict(kw)))
+        self._check("verify", original.path)
+        kw.pop("timing", None)
         if self.verify_result is not None:
             return self.verify_result
         probe_fn = self._probe_encoded if kw.get("encoded") else self.probe
@@ -385,8 +470,12 @@ class Fakes:
             append_parts=self.append_parts,
             mux=self.mux,
             window_scores=self.window_scores,
+            straight_scores=self.straight_scores,
             verify=self.verify,
             probe=self.probe,
+            timeline=self.timeline,
+            encode_pieces=self.encode_pieces,
+            ffmpeg_version=self.ffmpeg_version,
         )
 
     def names(self) -> list[str]:
@@ -673,7 +762,7 @@ def test_multi_part_encode_order_of_operations(settings: Settings, state: State)
     assert fakes.calls[names.index("search_crf")][1] == combined
     mux = fakes.calls[names.index("mux")]
     assert mux[1] == [combined]
-    assert mux[2] == fakes.calls[names.index("encode_full")][3]
+    assert mux[2] == NewVideo((fakes.calls[names.index("encode_full")][3],))
     verify = fakes.calls[names.index("verify")][3]
     assert verify["original_duration_s"] == pytest.approx(200.0)
     assert verify["original_size"] == 5000
@@ -1021,6 +1110,7 @@ def test_default_pipeline_uses_the_real_stages() -> None:
     assert pipeline.search_crf is encode_module.search_crf
     assert pipeline.encode_full is encode_module.encode_full
     assert pipeline.window_scores is runner_module.guard_window_scores
+    assert pipeline.straight_scores is runner_module.straight_window_scores
 
 
 def test_guard_window_scores_scores_four_20s_windows_of_both_files(
@@ -1036,6 +1126,7 @@ def test_guard_window_scores_scores_four_20s_windows_of_both_files(
         return next(scores)
 
     monkeypatch.setattr(quality_module, "vmaf_mean", fake_vmaf)
+    _starts_at(monkeypatch, 0.0)
     source = _info(tmp_path / "copy.mkv", 1, 1.0, duration_s=1000.0)
     out = tmp_path / "work" / "Film.mkv"
     reporter = RecordingReporter()
@@ -1053,6 +1144,41 @@ def test_guard_window_scores_scores_four_20s_windows_of_both_files(
     assert sum("quality guard" in s for s in reporter.stages) == 4
 
 
+def _starts_at(monkeypatch: pytest.MonkeyPatch, start_s: float) -> None:
+    def probed(path: Path, tools: Tools, reporter: Reporter) -> MediaInfo:
+        return dataclasses.replace(_info(path, 1, 1.0), start_s=start_s)
+
+    monkeypatch.setattr(runner_module, "probe", probed)
+
+
+@pytest.mark.parametrize(
+    ("container", "moved"),
+    [("matroska,webm", 0.05), ("mpegts", 0.0)],  # a time in a TS file is not one in the output
+)
+def test_guard_windows_show_the_same_frames_when_the_files_start_at_different_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, container: str, moved: float
+) -> None:
+    """ffmpeg counts from the start of a file, which an added subtitle can make earlier."""
+    calls: list[dict[str, Any]] = []
+
+    def fake_vmaf(*args: Any, **kw: Any) -> float:
+        calls.append(kw)
+        return 99.0
+
+    monkeypatch.setattr(quality_module, "vmaf_mean", fake_vmaf)
+    _starts_at(monkeypatch, 0.033)
+    source = dataclasses.replace(
+        _info(tmp_path / "copy.mkv", 1, 1.0), start_s=0.083, container=container
+    )
+    reporter = RecordingReporter()
+    result = runner_module.guard_window_scores(
+        TOOLS, source, tmp_path / "o.mkv", _settings_stub(), tmp_path, reporter, [(19.0, 20.0)]
+    )
+    assert list(result) == [99.0]
+    assert calls[0]["reference_start_s"] == 19.0
+    assert calls[0]["distorted_start_s"] == pytest.approx(19.0 + moved)
+
+
 def test_guard_window_scores_short_film_uses_one_shorter_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1063,6 +1189,7 @@ def test_guard_window_scores_short_film_uses_one_shorter_window(
         return 99.0
 
     monkeypatch.setattr(quality_module, "vmaf_mean", fake_vmaf)
+    _starts_at(monkeypatch, 0.0)
     source = _info(tmp_path / "copy.mkv", 1, 1.0, duration_s=10.0)
     result = runner_module.guard_window_scores(
         TOOLS, source, tmp_path / "o.mkv", _settings_stub(), tmp_path, RecordingReporter()
@@ -1107,8 +1234,8 @@ def test_scratch_is_reserved_for_the_muxed_output_before_it_runs(tmp_path: Path)
 
 
 def test_encode_fits_when_scratch_has_room_for_copy_video_and_output(tmp_path: Path) -> None:
-    # 1000 bytes each for the copy, the encoded video and the output, plus the tool's marker
-    settings = _settings(tmp_path, scratch_cap_bytes=3200)
+    # 1000 bytes each for the copy, the encoded video and the output, plus the tool's own files
+    settings = _settings(tmp_path, scratch_cap_bytes=3999)
     with _open_state(settings) as state:
         a = _source(settings, "a.avi", size=1000)
         _plan(state, a)
@@ -1159,16 +1286,16 @@ def _settings_stub() -> Settings:
     )
 
 
-def test_keyboard_interrupt_leaves_in_progress_and_cleans(settings: Settings, state: State) -> None:
+def test_keyboard_interrupt_pauses_the_file_and_cleans(settings: Settings, state: State) -> None:
     src = _source(settings, "a.avi")
     _plan(state, src)
     fakes = Fakes()
     fakes.fail["encode_full"] = lambda p: KeyboardInterrupt()
     with pytest.raises(KeyboardInterrupt):
         _run(settings, state, fakes)
-    assert _status(state, src).status is Status.ENCODING
-    assert _scratch_files(settings) == []
-    # the next run resets it and finishes it
+    assert _status(state, src).status is Status.PAUSED
+    assert all("pieces" in name for name in _scratch_files(settings))  # only the chosen CRF
+    # the next run finishes it
     summary = _run(settings, state, Fakes())
     assert summary.completed == 1
 
@@ -1271,7 +1398,9 @@ def test_existing_destination_is_never_overwritten(settings: Settings, state: St
 # --- deadline, resume, scope ---------------------------------------------------------------
 
 
-def test_run_stops_after_current_file_at_deadline(settings: Settings, state: State) -> None:
+def test_run_stops_in_the_middle_of_a_file_at_the_deadline(
+    settings: Settings, state: State
+) -> None:
     paths = [_source(settings, f"{n}.avi") for n in ("a", "b", "c")]
     for est, path in zip((900, 500, 100), paths, strict=True):
         _plan(state, path, est=est)
@@ -1280,11 +1409,12 @@ def test_run_stops_after_current_file_at_deadline(settings: Settings, state: Sta
     fakes.encode_advances = timedelta(hours=2)
     summary = _run(settings, state, fakes, deadline=START + timedelta(hours=1), clock=clock)
     assert summary.stopped_by_deadline
-    assert summary.completed == 1
-    assert _status(state, paths[0]).status is Status.COMPLETED
+    assert summary.completed == 0
+    assert _status(state, paths[0]).status is Status.PAUSED
     assert _status(state, paths[1]).status is Status.PENDING
     assert _status(state, paths[2]).status is Status.PENDING
-    assert _scratch_files(settings) == []  # a prefetch of the next file is dropped
+    # a prefetch of the next file is dropped; only the chosen CRF stays
+    assert [Path(name).name for name in _scratch_files(settings)] == [CHECKPOINT]
 
 
 def test_deadline_already_passed_starts_nothing(settings: Settings, state: State) -> None:
@@ -1301,8 +1431,13 @@ def test_run_resumes_without_redoing_completed(settings: Settings, state: State)
     _plan(state, a, est=900)
     _plan(state, b, est=100)
     clock = Clock()
-    first = Fakes(clock)
-    first.encode_advances = timedelta(hours=2)
+    first = Fakes()
+
+    def time_comes(path: Path) -> None:
+        if _named(path, "b.avi"):
+            clock.t += timedelta(hours=2)
+
+    first.fail["probe"] = time_comes
     _run(settings, state, first, deadline=START + timedelta(hours=1), clock=clock)
     assert first.names().count("encode_full") == 1
     assert _status(state, a).status is Status.COMPLETED
@@ -1434,9 +1569,8 @@ def test_default_mux_swaps_video_and_accepts_warnings(
 ) -> None:
     seen = _fake_run_tool(monkeypatch, returncode=1)  # mkvmerge: 1 = warnings only
     out = tmp_path / "out.mkv"
-    runner_module.mux(
-        TOOLS, [tmp_path / "src.mkv"], tmp_path / "video.mkv", out, RecordingReporter()
-    )
+    video = NewVideo((tmp_path / "video.mkv",))
+    runner_module.mux(TOOLS, [tmp_path / "src.mkv"], video, out, RecordingReporter())
     ((cmd, kwargs),) = seen
     assert cmd[:4] == ["mkvmerge", "--gui-mode", "-o", str(out)]
     assert "--no-video" in cmd
@@ -1636,7 +1770,7 @@ def test_cli_run_passes_deadline_and_path(tmp_path: Path, monkeypatch: pytest.Mo
         str(target),
     )
     assert result.exit_code == 0, result.output
-    assert "deadline reached" in result.output
+    assert "Stopped at " in result.output and "the next run carries on" in result.output
     (kw,) = calls
     assert kw["deadline"] is not None
     assert kw["deadline"] - datetime.now() <= timedelta(hours=3)
@@ -2334,12 +2468,23 @@ def test_scratch_work_stays_inside_the_tool_folder(settings: Settings, state: St
     copy_dest = fakes.calls[0][2]
     assert copy_dest.parent == ours
     mux = next(c for c in fakes.calls if c[0] == "mux")
-    assert mux[3].parent.parent == ours and mux[3].parent.name.startswith("work-")
+    work = mux[3].parent.parent
+    assert work.parent == ours and work.name.startswith("work-")
+
+
+@pytest.mark.parametrize("name", ["video.avi", "source.avi", "pieces.avi", "output.avi"])
+def test_a_film_can_have_the_name_of_a_work_file(
+    settings: Settings, state: State, name: str
+) -> None:
+    src = _source(settings, name)
+    _plan(state, src)
+    fakes = Fakes()
+    assert _run(settings, state, fakes).completed == 1, _status(state, src).note
 
 
 def test_foreign_files_in_scratch_do_not_count_toward_the_cap(tmp_path: Path) -> None:
-    # room for the copy, the encoded video and the output (1000 each) plus the marker
-    settings = _settings(tmp_path, scratch_cap_bytes=3200)
+    # room for the copy, the encoded video and the output (1000 each) plus the tool's own files
+    settings = _settings(tmp_path, scratch_cap_bytes=3999)
     settings.scratch_dir.mkdir(parents=True)
     (settings.scratch_dir / "big-foreign.bin").write_bytes(b"f" * 5000)
     src = _source(settings, "a.avi")
@@ -2887,7 +3032,7 @@ def test_ctrl_c_during_the_mux_leaves_no_staged_subtitle_behind(
     fakes.fail["mux"] = lambda p: KeyboardInterrupt()
     with pytest.raises(KeyboardInterrupt):
         _run(settings, state, fakes)
-    assert _scratch_files(settings) == []
+    assert [Path(name).name for name in _scratch_files(settings)] == [CHECKPOINT]
     assert cache.read_bytes() == SRT_BYTES
     assert _subtitle_of(state, rec).status is SubtitleStatus.FOUND
     assert not (settings.completed_dir / "a.mkv").exists()
@@ -3376,7 +3521,7 @@ def test_real_guard_window_scores_of_a_real_mux(tmp_path: Path) -> None:
     video = tmp_path / "video.mkv"
     encode_module.encode_full(info, tools, settings, 24, video, reporter)
     output = tmp_path / "out.mkv"
-    runner_module.mux(tools, [clip], video, output, reporter)
+    runner_module.mux(tools, [clip], NewVideo((video,)), output, reporter)
     scores = runner_module.guard_window_scores(
         tools, info, output, settings, tmp_path / "work", reporter
     )
@@ -3387,6 +3532,19 @@ def test_real_guard_window_scores_of_a_real_mux(tmp_path: Path) -> None:
         tools, info, clip, settings, tmp_path / "work", reporter
     )
     assert same > 99.0
+    # a window encoded for itself scores as it does in the film, and a coarser one worse
+    span = [(2.0, 3.0)]
+    (inside,) = runner_module.guard_window_scores(
+        tools, info, output, settings, tmp_path / "work", reporter, span
+    )
+    (alone,), (coarse,) = (
+        runner_module.straight_window_scores(
+            tools, info, crf, settings, tmp_path / "work", reporter, span
+        )
+        for crf in (24, 45)
+    )
+    assert alone == pytest.approx(inside, abs=1.5)
+    assert coarse < inside - 5
 
 
 @pytest.mark.integration

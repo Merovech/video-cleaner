@@ -9,6 +9,7 @@ for the mux step, which copies them from the source untouched.
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import logging
 import math
@@ -140,6 +141,25 @@ def projected_saving(sample_in_bytes: int, sample_out_bytes: int) -> float:
     return 1.0 - sample_out_bytes / sample_in_bytes
 
 
+def x265_options(crf: int, settings: Settings) -> tuple[Option, ...]:
+    """The ffmpeg output options of every encode: the first real video stream only (capital V:
+    never an attached cover picture), as 10-bit x265, without chapters, tags, audio or
+    subtitles, which the mux takes from the source."""
+    if not X265_CRF_MIN <= crf <= X265_CRF_MAX:
+        raise ValueError(f"crf must be within {X265_CRF_MIN}..{X265_CRF_MAX}, got {crf}")
+    return (
+        ("-map", "0:V:0"),  # only the first real video stream (not cover art)
+        ("-map_chapters", "-1"),  # drop chapters: the mux takes them from the source
+        ("-map_metadata", "-1"),  # drop global and stream tags, same reason
+        ("-c:v", "libx265"),  # the encoder
+        ("-preset", settings.preset),  # speed against compression (slower = smaller)
+        ("-crf", str(crf)),  # constant quality: lower is better and bigger
+        ("-pix_fmt", "yuv420p10le"),  # 10-bit 4:2:0, which avoids banding in dark scenes
+        ("-an",),  # no audio
+        ("-sn",),  # no subtitles
+    )
+
+
 def build_x265_cmd(
     tools: Tools,
     src: Path,
@@ -159,8 +179,7 @@ def build_x265_cmd(
     chapters and global/stream tags, so the output holds the bare video track for the mux.
     Progress goes to stdout as ``-progress pipe:1`` key/value blocks.
     """
-    if not X265_CRF_MIN <= crf <= X265_CRF_MAX:
-        raise ValueError(f"crf must be within {X265_CRF_MIN}..{X265_CRF_MAX}, got {crf}")
+    encoder = x265_options(crf, settings)
     if start_s is not None and not (math.isfinite(start_s) and start_s >= 0):
         raise ValueError(f"start_s must be a non-negative number, got {start_s!r}")
     if length_s is not None and not (math.isfinite(length_s) and length_s > 0):
@@ -176,15 +195,7 @@ def build_x265_cmd(
             ("-nostdin",),  # never wait for keyboard input
             *window,
             ("-i", str(src)),  # the input file
-            ("-map", "0:V:0"),  # only the first real video stream (not cover art)
-            ("-map_chapters", "-1"),  # drop chapters: the mux takes them from the source
-            ("-map_metadata", "-1"),  # drop global and stream tags, same reason
-            ("-c:v", "libx265"),  # the encoder
-            ("-preset", settings.preset),  # speed against compression (slower = smaller)
-            ("-crf", str(crf)),  # constant quality: lower is better and bigger
-            ("-pix_fmt", "yuv420p10le"),  # 10-bit 4:2:0, which avoids banding in dark scenes
-            ("-an",),  # no audio
-            ("-sn",),  # no subtitles
+            *encoder,
             *PROGRESS_OPTIONS,
             ("-y",),  # overwrite the work file of an interrupted earlier attempt
             (str(dst),),  # the output file
@@ -468,7 +479,8 @@ def search_crf(
             ]
         finally:
             for enc in encodes:
-                enc.encoded.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):  # they go with the folder
+                    enc.encoded.unlink(missing_ok=True)
         points.append((crf, sum(scores) / len(scores)))
         sizes.append((crf, sum(enc.encoded_bytes for enc in encodes)))
     chosen = choose_crf(points, settings.vmaf_target, settings.crf_min, settings.crf_max)

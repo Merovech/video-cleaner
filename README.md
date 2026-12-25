@@ -4,7 +4,7 @@ A Python command-line tool that re-encodes a video library to HEVC (x265) to rec
 without ever modifying the source library.
 
 `video-cleaner start --until 07:00` does everything in one go (survey, subtitle lookups, plan,
-encode) and carries on the next night where it stopped.
+encode), stops on time, in the middle of a film if need be, and carries on from there the next night.
 
 Status: early development. `start`, `doctor`, `survey`, `plan`, `calibrate`, `run`,
 `status` and `report` work: `run` encodes with x265 at a per-file CRF found by a VMAF sample

@@ -446,7 +446,10 @@ def _print_run_summary(
     if summary.stop_reason:
         print_tagged(Level.WARN, f"Run stopped: {summary.stop_reason}")
     elif summary.stopped_by_deadline:
-        print_tagged(Level.INFO, "Run ended: deadline reached (the file in progress was finished)")
+        print_tagged(
+            Level.INFO,
+            f"Stopped at {datetime.now():%H:%M}, the stop time; the next run carries on from here",
+        )
     else:
         print_tagged(Level.OK, "Run ended: queue finished")
     if summary.changed_since_start:
@@ -516,7 +519,7 @@ def run(
         except KeyboardInterrupt:
             print_tagged(
                 Level.WARN,
-                "run interrupted; the file in progress is retried on the next run",
+                "run interrupted; the next run carries on from here",
                 stderr=True,
             )
             raise typer.Exit(code=EXIT_INTERRUPTED) from None
@@ -616,7 +619,7 @@ def start(
             )
             raise typer.Exit(code=EXIT_INTERRUPTED) from None
     if done.run is None:
-        print_tagged(Level.INFO, f"Stopped: {_start.STOPPED_IN_SURVEY}")
+        print_tagged(Level.INFO, f"Stopped: {_start.STOPPED_EARLY}")
     else:
         _print_run_summary(done.run, changed_hint="the next `start` takes them")
     print_tagged(Level.INFO, done.queue)

@@ -620,6 +620,22 @@ def test_search_crf_window_without_video_is_an_encode_error(
         search_crf(info, _tools(), _settings(), tmp_path / "w", RecordingReporter())
 
 
+def test_a_sample_that_cannot_be_removed_does_not_hide_why_the_search_ended(
+    fake: FakeTools, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupted(*_args: Any, **_kwargs: Any) -> float:
+        raise KeyboardInterrupt
+
+    def in_use(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(13, "in use", str(self))
+
+    monkeypatch.setattr(quality_module, "vmaf_mean", interrupted)
+    monkeypatch.setattr(Path, "unlink", in_use)
+    info = _media(tmp_path / "m.mkv", 1000.0)
+    with pytest.raises(KeyboardInterrupt):
+        search_crf(info, _tools(), _settings(), tmp_path / "w", RecordingReporter())
+
+
 def test_search_crf_ffmpeg_failure_propagates(fake: FakeTools, tmp_path: Path) -> None:
     fake.fail_crf = 24
     info = _media(tmp_path / "m.mkv", 1000.0)

@@ -27,7 +27,7 @@ from typing import Any
 from video_cleaner.probe import MediaInfo
 from video_cleaner.subtitles.models import QuotaInfo
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 _log = logging.getLogger("video_cleaner.state")
 _BUSY_TIMEOUT_S = 30.0
 # A real tried_ids list is a handful of ids; anything past this is damage, not a record.
@@ -58,6 +58,7 @@ class Status(StrEnum):
     LEFT_ALONE = "left_alone"
     FLAGGED = "flagged"
     RETRY = "retry"
+    PAUSED = "paused"  # stopped before it was finished; a run carries on with it first
     STALE = "stale"
 
 
@@ -99,6 +100,8 @@ IN_PROGRESS = (
     Status.MUXING,
     Status.VERIFYING,
 )
+# What a run may still take, whatever became of it before.
+WAITING = (Status.PAUSED, Status.PENDING, Status.RETRY)
 _INTERRUPTED_NOTE = "reset after interrupted run"
 
 # One row per (first-part path, size, mtime), like `files`, so an original that was overwritten
@@ -194,6 +197,7 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     3: ("ALTER TABLE files ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",),
     4: (_SUBTITLES_TABLE, _SUBTITLES_INDEX),
     5: (_DENSITIES_TABLE,),
+    6: (),  # Status.PAUSED: nothing to change, but an older version could not read it
 }
 # Outcomes that never replace a FOUND record.
 _NEVER_OVER_FOUND = frozenset(

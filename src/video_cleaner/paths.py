@@ -14,6 +14,7 @@ Two keys, for two jobs:
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -78,6 +79,14 @@ def is_under(path: Path | str, root: Path | str) -> bool:
     inner = path_key(path)
     outer = path_key(root).rstrip("\\/")
     return inner == outer or inner.startswith(outer + os.sep)
+
+
+def is_link_like(entry: os.DirEntry[str] | Path) -> bool:
+    """A symlink, or on Windows any reparse point (a junction is not reported as a symlink)."""
+    if entry.is_symlink():
+        return True
+    attributes = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+    return bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def _outputs(settings: Settings, extra: Sequence[tuple[str, Path]]) -> list[tuple[str, Path]]:

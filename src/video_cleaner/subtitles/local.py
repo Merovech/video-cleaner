@@ -15,12 +15,12 @@ from __future__ import annotations
 import logging
 import os
 import re
-import stat
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from video_cleaner.atomicio import read_bytes_capped
+from video_cleaner.paths import is_link_like
 from video_cleaner.subtitles.names import (
     TitleYear,
     normalise_title,
@@ -90,14 +90,6 @@ class LocalSubtitle:
 class LocalCandidate:
     path: Path
     confidence: float
-
-
-def is_link_like(entry: os.DirEntry[str]) -> bool:
-    """A symlink, or on Windows any reparse point (a junction is not reported as a symlink)."""
-    if entry.is_symlink():
-        return True
-    attributes = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
-    return bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def _subtitle_extension(name: str) -> str | None:

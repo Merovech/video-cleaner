@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -199,4 +200,5 @@ def vmaf_mean(
         )
         return parse_vmaf_log(log)
     finally:
-        log.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):  # it goes with the folder; the reason to end counts
+            log.unlink(missing_ok=True)

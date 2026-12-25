@@ -542,3 +542,12 @@ def test_a_finished_line_can_be_logged_in_other_words_and_at_another_level(
     assert console.count("film.mkv: flagged") == 1 and "lib/film.mkv" not in console
     (logged,) = _lines_with(path, "film.mkv: flagged")
     assert " INFO " in logged and "lib/film.mkv: flagged" in logged
+
+
+def test_the_progress_of_a_later_part_counts_what_came_before_it() -> None:
+    """BLOCK is 60 s into its own part; the part starts 30 s into a film of 120 s."""
+    (whole,) = list(parse_ffmpeg_progress(_lines(BLOCK), duration_s=120.0))
+    (p,) = list(parse_ffmpeg_progress(_lines(BLOCK), duration_s=120.0, start_s=30.0))
+    assert whole.percent is not None and p.percent == pytest.approx(whole.percent + 25.0)
+    assert whole.eta_s is not None and whole.speed is not None
+    assert p.eta_s == pytest.approx(whole.eta_s - 30.0 / whole.speed)

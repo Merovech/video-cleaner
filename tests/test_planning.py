@@ -669,4 +669,41 @@ def test_join_names_are_safe_to_print(state: State) -> None:
 def test_an_interrupted_file_is_still_in_the_queue(state: State) -> None:
     _add(state, ENC, "encode", ("x",), est=10)
     state.set_status(ENC, Status.ENCODING)
-    assert planning.queue_line(state) == "Queue: 1 file left; next: Heat (1995).avi"
+    assert [r.path for r in planning.work_queue(state)] == [ENC]
+    assert planning.queue_line(state) == (
+        "In progress: Heat (1995).avi (encoding); if no run is going on, it was cut off there and "
+        "the next one picks it up again. Queue: 1 file left"
+    )
+
+
+def test_what_comes_after_a_file_in_progress_is_not_guessed(state: State) -> None:
+    """After a crash the next run first looks at what is left of the file, and only then knows
+    whether it is carried on with first or comes after the others."""
+    _add(state, ENC, "encode", ("x",), est=10)
+    _add(state, LIB / "b.avi", "encode", ("x",), est=99)
+    state.set_status(ENC, Status.VERIFYING, "40% encoded")
+    line = planning.queue_line(state)
+    assert line.startswith("In progress: Heat (1995).avi (verifying, 40% encoded); ")
+    assert line.endswith("Queue: 2 files left")
+    assert "b.avi" not in line
+
+
+def test_a_paused_file_is_the_first_in_the_queue_and_is_named(state: State) -> None:
+    _add(state, ENC, "encode", ("x",), est=10)
+    _add(state, LIB / "b.avi", "encode", ("x",), est=99)
+    state.set_status(ENC, Status.PAUSED, "61% encoded, stopped 2026-12-24 07:00")
+    assert [r.path for r in planning.work_queue(state)] == [ENC, LIB / "b.avi"]
+    assert planning.queue_line(state) == (
+        "Paused: Heat (1995).avi (61% encoded, stopped 2026-12-24 07:00); it is carried on with "
+        "first. Queue: 2 files left"
+    )
+    assert planning.build_plan(state).est_saving_bytes == 109  # still to be saved
+
+
+def test_a_paused_file_that_waits_for_a_subtitle_is_not_called_the_next(state: State) -> None:
+    _add(state, ENC, "encode", ("x",), est=10)
+    record = state.get(ENC)
+    assert record is not None
+    _want(state, ENC, record.size)
+    state.set_status(ENC, Status.PAUSED, "61% encoded")
+    assert planning.queue_line(state) == "Queue: empty; 1 file waiting on subtitles"
