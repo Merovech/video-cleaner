@@ -1,7 +1,8 @@
-"""The time of every video frame of a file, and of the start of its sound, read with ffprobe."""
+"""The times of the video frames of a file, and of the start of its sound, read with ffprobe."""
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import itertools
 from collections.abc import Iterable, Iterator
@@ -13,6 +14,7 @@ from video_cleaner.tools import Tools, run_tool
 
 _PROGRESS_EVERY = 5000
 _FIRST_PACKETS = 3  # of an audio stream: the first can be without a time
+_AROUND_S = 1.0  # a film's frames are closer together than this
 
 
 class NoFrameTimes(Exception):
@@ -83,6 +85,42 @@ def read_all_frames(
     if any(a[0] == b[0] for a, b in itertools.pairwise(frames)):
         raise NoFrameTimes("video frames with the same time")
     return frames
+
+
+def just_before_frame(tools: Tools, path: Path, at_s: float, reporter: Reporter) -> float:
+    """*at_s*, moved to just before the first frame of *path* that is shown then or later.
+
+    For reading the same frames from *path* and from a file with the same frames. ffmpeg starts
+    with the first frame at or after the time it is given, but in the time base of the file: an
+    AVI counts in whole frames, so there it is the nearest frame, which can be the one before.
+    Matroska times are rounded to milliseconds, so two files can have a frame on either side of
+    *at_s*. A quarter of a frame before it, every file starts with that frame.
+
+    *at_s* and the result are times of the file (not counted from its start). Without a frame on
+    both sides nearby, *at_s* stays as it is. Raises `ToolFailed`.
+    """
+    times: list[float] = []
+
+    def collect(lines: Iterable[str]) -> Iterator[Progress]:
+        for line in lines:
+            shown, _, rest = line.strip().partition(",")
+            decoded, _, flags = rest.partition(",")
+            if "D" in flags:  # never shown
+                continue
+            for when in (shown, decoded):  # most frames of an AVI have only the second
+                with contextlib.suppress(ValueError):
+                    times.append(float(when))
+                    break
+        yield from ()
+
+    around = ("-read_intervals", f"{max(0.0, at_s - _AROUND_S):.3f}%{at_s + _AROUND_S:.3f}")
+    cmd = _packets_cmd(tools, path, "V:0", "pts_time,dts_time,flags", around)
+    run_tool(cmd, label=f"frames near {at_s:.1f} s {path.name}", reporter=reporter, parser=collect)
+    times.sort()
+    first = bisect.bisect_left(times, at_s)
+    if not 0 < first < len(times):
+        return at_s
+    return times[first] - (times[first] - times[first - 1]) / 4
 
 
 def read_audio_starts(

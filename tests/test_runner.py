@@ -24,7 +24,7 @@ import pytest
 from typer.testing import CliRunner
 
 from media import RecordingReporter as MediaReporter
-from media import make_clip, vmaf_tools
+from media import make_clip, run_command, vmaf_tools
 from video_cleaner import cli as cli_module
 from video_cleaner import encode as encode_module
 from video_cleaner import logarchive, stopping
@@ -1169,11 +1169,48 @@ def _starts_at(monkeypatch: pytest.MonkeyPatch, start_s: float) -> None:
         return dataclasses.replace(_info(path, 1, 1.0), start_s=start_s)
 
     monkeypatch.setattr(runner_module, "probe", probed)
+    monkeypatch.setattr(runner_module, "just_before_frame", lambda tools, path, at_s, rep: at_s)
+
+
+@pytest.mark.parametrize(("start_s", "at_s"), [(0.0, 19.0), (1.4, 20.4)])
+def test_a_guard_window_starts_just_before_a_frame_in_both_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start_s: float, at_s: float
+) -> None:
+    calls: list[dict[str, Any]] = []
+    asked: list[tuple[Path, float]] = []
+
+    def fake_vmaf(*args: Any, **kw: Any) -> float:
+        calls.append(kw)
+        return 99.0
+
+    def before(tools: Tools, path: Path, at_s: float, reporter: Reporter) -> float:
+        asked.append((path, at_s))
+        return at_s + 0.012
+
+    monkeypatch.setattr(quality_module, "vmaf_mean", fake_vmaf)
+    _starts_at(monkeypatch, start_s)
+    monkeypatch.setattr(runner_module, "just_before_frame", before)
+    source = dataclasses.replace(_info(tmp_path / "copy.mkv", 1, 1.0), start_s=start_s)
+    runner_module.guard_window_scores(
+        TOOLS,
+        source,
+        tmp_path / "o.mkv",
+        _settings_stub(),
+        tmp_path,
+        RecordingReporter(),
+        [(19.0, 20.0)],
+    )
+    # asked in the times of the file, used counted from its start
+    ((path, asked_s),) = asked
+    assert path == source.path and asked_s == pytest.approx(at_s)
+    assert calls[0]["reference_start_s"] == pytest.approx(19.012)
+    assert calls[0]["distorted_start_s"] == pytest.approx(19.012)
 
 
 @pytest.mark.parametrize(
     ("container", "moved"),
-    [("matroska,webm", 0.05), ("mpegts", 0.0)],  # a time in a TS file is not one in the output
+    # a frame of a TS file has its time from the start of the file in the output
+    [("matroska,webm", 0.05), ("mpegts", -0.033)],
 )
 def test_guard_windows_show_the_same_frames_when_the_files_start_at_different_times(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, container: str, moved: float
@@ -3565,6 +3602,40 @@ def test_real_guard_window_scores_of_a_real_mux(tmp_path: Path) -> None:
     )
     assert alone == pytest.approx(inside, abs=1.5)
     assert coarse < inside - 5
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("name", ["src.avi", "silent.avi", "src.ts", "src.mkv"])
+def test_real_guard_compares_the_same_frames_wherever_a_window_starts(
+    tmp_path: Path, name: str
+) -> None:
+    """An AVI counts in frames, so ffmpeg rounds a start to the nearest one; a Matroska output
+    starts with the next. And a Matroska time can be a millisecond off in the output."""
+    tools = vmaf_tools()
+    reporter = MediaReporter()
+    clip = make_clip(tools, tmp_path / "clip.mkv", duration_s=4.0, rate="24000/1001")
+    video_as = ["-c:v", "mpeg4", "-q:v", "2", "-bf", "2"]
+    if name == "src.ts":
+        video_as = ["-c:v", "libx264", "-crf", "12", "-g", "12"]
+    sound_as = ["-an"] if name == "silent.avi" else ["-c:a", "ac3"]
+    if name == "src.mkv":
+        clip.rename(tmp_path / name)
+    else:
+        cmd = [str(tools.ffmpeg), "-nostdin", "-v", "error", "-i", str(clip)]
+        run_command([*cmd, *video_as, *sound_as, "-map_chapters", "-1", str(tmp_path / name)])
+    delay_ms = 1 if name == "src.mkv" else 0
+    info = probe_module.probe(tmp_path / name, tools, reporter)
+    settings = _settings(tmp_path)
+    video, output = tmp_path / "video.mkv", tmp_path / "out.mkv"
+    encode_module.encode_full(info, tools, settings, 16, video, reporter)
+    new = NewVideo((video,), delay_ms=delay_ms)
+    runner_module.mux(tools, [info.path], new, output, reporter)
+    frame_s = 1001 / 24000
+    starts = [round(48 * frame_s + part * frame_s, 3) for part in (0.0, 0.02, 0.2, 0.4, 0.6, 0.8)]
+    scores = runner_module.guard_window_scores(
+        tools, info, output, settings, tmp_path / "work", reporter, [(s, 1.0) for s in starts]
+    )
+    assert min(scores) > max(scores) - 1.0, dict(zip(starts, scores, strict=True))
 
 
 @pytest.mark.integration
