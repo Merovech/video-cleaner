@@ -62,6 +62,7 @@ from video_cleaner.config import Settings
 from video_cleaner.consolefmt import Level, gib
 from video_cleaner.decide import Action, decide
 from video_cleaner.encode import CrfSearchResult, EncodeError
+from video_cleaner.frametimes import just_before_frame
 from video_cleaner.instancelock import instance_lock, lock_path_for
 from video_cleaner.logging_setup import printable, redact
 from video_cleaner.manifest import (
@@ -257,19 +258,21 @@ def guard_window_scores(
 
     *spans* are the windows, (start, length) counted from the start of *source*. Without them
     they are the `encode.guard_windows`, which the CRF search has sampled too. The same window
-    of both files is scored with `quality.vmaf_mean`. One score per window, for
-    `quality.evaluate_guard`.
+    of both files is scored with `quality.vmaf_mean`, from just before a frame, so that both start
+    with the same one. One score per window, for `quality.evaluate_guard`.
     """
     if spans is None:
         spans = encode.guard_windows(source.duration_s)
-    # A frame has the same time in both, but ffmpeg counts from where a file starts, and an added
-    # subtitle can start before everything else. Only Matroska times are kept as they are.
-    moved_s = 0.0
+    # ffmpeg counts from where a file starts, which an added subtitle can make earlier. A frame has
+    # its time of a Matroska source in the output too; of any other, its time from the start.
+    moved_s = -probe(output, tools, reporter).start_s
     if pieces.is_matroska(source):
-        moved_s = source.start_s - probe(output, tools, reporter).start_s
+        moved_s += source.start_s
     scores: list[float] = []
     for index, (start, length) in enumerate(spans, start=1):
         reporter.stage(f"quality guard window {index}/{len(spans)}: {output.name}")
+        in_file = just_before_frame(tools, source.path, start + source.start_s, reporter)
+        start = in_file - source.start_s
         scores.append(
             quality.vmaf_mean(
                 tools,
