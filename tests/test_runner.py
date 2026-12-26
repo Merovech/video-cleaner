@@ -1144,6 +1144,26 @@ def test_guard_window_scores_scores_four_20s_windows_of_both_files(
     assert sum("quality guard" in s for s in reporter.stages) == 4
 
 
+@pytest.mark.parametrize("duration_s", [10.0, 100.0, 1000.0, 5929.595])
+def test_the_search_samples_every_scene_the_guard_scores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, duration_s: float
+) -> None:
+    """Else a good encode is refused after hours for scenes the search never saw."""
+    guarded: list[tuple[float, float]] = []
+
+    def fake_vmaf(*args: Any, **kw: Any) -> float:
+        guarded.append((kw["reference_start_s"], kw["reference_length_s"]))
+        return 95.0
+
+    monkeypatch.setattr(quality_module, "vmaf_mean", fake_vmaf)
+    _starts_at(monkeypatch, 0.0)
+    source = _info(tmp_path / "copy.mkv", 1, 1.0, duration_s=duration_s)
+    args = (_settings_stub(), tmp_path, RecordingReporter())
+    runner_module.guard_window_scores(TOOLS, source, tmp_path / "o.mkv", *args)
+
+    assert guarded and set(guarded) <= set(encode_module.search_windows(duration_s))
+
+
 def _starts_at(monkeypatch: pytest.MonkeyPatch, start_s: float) -> None:
     def probed(path: Path, tools: Tools, reporter: Reporter) -> MediaInfo:
         return dataclasses.replace(_info(path, 1, 1.0), start_s=start_s)

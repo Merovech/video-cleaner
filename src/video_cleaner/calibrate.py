@@ -119,8 +119,9 @@ def encode_sample(
 
     The library file is probed and read in place, read-only: ffprobe for the duration
     and the windows' source bytes, ffmpeg ``-ss`` input seeks for the encodes, which use the
-    run's preset and pixel format (`encode.encode_windows`). The windows are those of the CRF
-    search (`encode.sample_windows`); *window_count* and *window_length_s* exist for tests.
+    run's preset and pixel format (`encode.encode_windows`). The windows are the CRF search's
+    own (`encode.sample_windows`), without the quality guard's; *window_count* and
+    *window_length_s* exist for tests.
     """
     info = probe(sample.path, tools, reporter)
     spans = sample_windows(info.duration_s, window_count, window_length_s)

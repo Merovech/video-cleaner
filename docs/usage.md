@@ -139,10 +139,13 @@ activated virtual environment). `--help` works on every command.
 **Current state:** every command works, including the subtitle commands (`auth`,
 `subs resolve | status | retry`), the subtitle columns in the CSV files and the subtitle step of
 `run`; see [Subtitles](#subtitles). `run` searches a CRF per file (3 sample
-windows of 30 s encoded at CRF 20 and 24 and scored with VMAF, interpolated to the approved VMAF
-target and clamped to `crf_min`..the approved `crf_max`), leaves the file alone when the projected
-saving is under `min_saving`, encodes, muxes, scores 4 windows of 20 s against the original (the
-quality guard) and verifies the output. `calibrate --samples` reads the sample files from the
+windows of 30 s and the 4 windows of 20 s of the quality guard, encoded at CRF 20 and 24 and scored
+with VMAF, interpolated to the approved VMAF target and clamped to `crf_min`..the approved
+`crf_max`), leaves the file alone when the projected saving is under `min_saving`, encodes, muxes,
+scores the guard's 4 windows of the finished film against the original (the quality guard) and
+verifies the output. When the guard would refuse its windows at the CRF found for the target, the
+search lowers the CRF until it passes them; the log then says `lowered from N for the quality guard`.
+`calibrate --samples` reads the sample files from the
 library directly and read-only.
 
 `start`, `survey`, `plan`, `calibrate`, `run` and `subs resolve` take `--config PATH` (default
@@ -675,8 +678,8 @@ config file that still has it is refused as an unknown key.
 | `bitrate_floor_kbps` | `2500` | Files whose overall container bitrate (video plus audio) is below this are not re-encoded. A placeholder you set in the config; calibration does not change it. |
 | `vmaf_target` | `95.0` | VMAF the per-file CRF search aims for. Overridden by the approved calibration. |
 | `crf_min` / `crf_max` | `16` / `24` | Clamp for the chosen CRF. `crf_max` is overridden by the approved calibration. |
-| `guard_mean_floor` | `93.0` | Post-encode guard: minimum mean VMAF over the sample windows. |
-| `guard_worst_floor` | `88.0` | Post-encode guard: minimum worst-window VMAF. A placeholder you set in the config after reviewing the calibration table; calibration does not change it. |
+| `guard_mean_floor` | `93.0` | Post-encode guard: minimum mean VMAF over its 4 windows. The CRF search keeps to it too. |
+| `guard_worst_floor` | `88.0` | Post-encode guard: minimum worst-window VMAF. The CRF search keeps to it too. A placeholder you set in the config after reviewing the calibration table; calibration does not change it. |
 | `min_saving` | `0.10` | Keep the output only if it is at least this fraction smaller. |
 | `preset` | `slow` | x265 preset. |
 | `heartbeat_s` | `15.0` | The console is never silent longer than this. |
