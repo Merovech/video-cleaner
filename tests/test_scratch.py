@@ -137,7 +137,7 @@ def test_copy_verifies_size_and_hash(tmp_path: Path) -> None:
     data = src.read_bytes()
     assert result == CopyResult(dest=dest, size=len(data), sha256=hashlib.sha256(data).hexdigest())
     assert dest.read_bytes() == data
-    assert [p.name for p in out.iterdir()] == ["copy.mkv"]
+    assert sorted(p.name for p in out.iterdir()) == ["copy.mkv", "copy.mkv.json"]
 
 
 def test_copy_of_empty_file(tmp_path: Path) -> None:
@@ -810,3 +810,242 @@ def test_a_kept_folder_counts_with_what_is_in_it(tmp_path: Path) -> None:
     assert (folder / "a.mkv").is_file()
     assert not manager.reserve(701, tmp_path / "out.mkv")
     assert manager.reserve(700, tmp_path / "out.mkv")
+
+
+# --- a copy that is still there ------------------------------------------------------------
+
+
+def _copied(tmp_path: Path) -> tuple[Path, Path, CopyResult]:
+    src = make_src(tmp_path)
+    dest = tmp_path / "scratch" / "0123abcd-movie.mkv"
+    dest.parent.mkdir()
+    return src, dest, copy_with_progress(src, dest, FakeReporter(), chunk=CHUNK)
+
+
+def test_a_copy_that_is_still_there_is_checked_and_used_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src, dest, first = _copied(tmp_path)
+    written = dest.stat().st_mtime_ns
+    patch_open(monkeypatch, src, on_read=raise_after(0, AssertionError("the original is read")))
+    reporter = FakeReporter()
+    assert copy_with_progress(src, dest, reporter, chunk=CHUNK) == first
+    assert dest.stat().st_mtime_ns == written
+    assert reporter.stages == ["check the copy in scratch: movie.mkv"]
+    assert reporter.updates[-1].percent == 100.0
+
+
+def _damage(src: Path, dest: Path) -> None:
+    """One byte, as after a power cut: the size and all else are right."""
+    data = bytearray(dest.read_bytes())
+    data[len(data) // 2] ^= 1
+    dest.write_bytes(data)
+
+
+def _shorten(src: Path, dest: Path) -> None:
+    dest.write_bytes(dest.read_bytes()[:-1])
+
+
+def _new_original(src: Path, dest: Path) -> None:
+    src.write_bytes(os.urandom(src.stat().st_size))
+    os.utime(src, ns=(1, 1))
+
+
+def _longer_original(src: Path, dest: Path) -> None:
+    st = src.stat()
+    src.write_bytes(src.read_bytes() + b"more")
+    os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+
+def _no_record(src: Path, dest: Path) -> None:
+    scratch.record_path(dest).unlink()
+
+
+def _bad_record(src: Path, dest: Path) -> None:
+    scratch.record_path(dest).write_bytes(b'{"size": 1')
+
+
+def _odd_record(src: Path, dest: Path) -> None:
+    scratch.record_path(dest).write_bytes(b"[]")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _damage,
+        _shorten,
+        _new_original,
+        _longer_original,
+        _no_record,
+        _bad_record,
+        _odd_record,
+    ],
+)
+def test_a_copy_that_is_not_the_original_is_made_again(
+    tmp_path: Path, change: Callable[[Path, Path], None]
+) -> None:
+    src, dest, _ = _copied(tmp_path)
+    change(src, dest)
+    reporter = FakeReporter()
+    result = copy_with_progress(src, dest, reporter, chunk=CHUNK)
+    assert dest.read_bytes() == src.read_bytes()
+    assert result.sha256 == hashlib.sha256(src.read_bytes()).hexdigest()
+    assert reporter.stages[-1] == "copy: movie.mkv"
+    again = FakeReporter()
+    copy_with_progress(src, dest, again, chunk=CHUNK)
+    assert again.stages == ["check the copy in scratch: movie.mkv"]
+
+
+@pytest.mark.parametrize("change", [_new_original, _longer_original])
+def test_a_copy_of_another_version_is_not_even_read(
+    tmp_path: Path, change: Callable[[Path, Path], None]
+) -> None:
+    src, dest, _ = _copied(tmp_path)
+    change(src, dest)
+    reporter = FakeReporter()
+    copy_with_progress(src, dest, reporter, chunk=CHUNK)
+    assert reporter.stages == ["copy: movie.mkv"]
+
+
+def test_a_copy_that_cannot_be_read_is_made_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bad spot on the local disk is not a problem of the film."""
+    src, dest, first = _copied(tmp_path)
+    patch_open(monkeypatch, dest, on_read=raise_after(1, OSError(errno.EIO, "a bad sector")))
+    reporter = FakeReporter()
+    assert copy_with_progress(src, dest, reporter, chunk=CHUNK) == first
+    assert reporter.stages[-1] == "copy: movie.mkv"
+
+
+def test_a_copy_that_is_no_good_is_gone_before_the_new_one_takes_its_room(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src, dest, _ = _copied(tmp_path)
+    _damage(src, dest)
+    there: list[bool] = []
+    patch_open(
+        monkeypatch,
+        src,
+        on_read=lambda _n: there.append(dest.exists() or scratch.record_path(dest).exists()),
+    )
+    copy_with_progress(src, dest, FakeReporter(), chunk=CHUNK)
+    assert there and not any(there)
+
+
+def test_a_stop_during_the_check_does_not_cost_the_copy(tmp_path: Path) -> None:
+    src, dest, first = _copied(tmp_path)
+    with (
+        stopping.stop_at(datetime.now() - timedelta(seconds=1)),
+        pytest.raises(stopping.StopRequested),
+    ):
+        copy_with_progress(src, dest, FakeReporter(), chunk=CHUNK)
+    assert scratch.is_kept_copy(dest)
+    assert copy_with_progress(src, dest, FakeReporter(), chunk=CHUNK) == first
+
+
+def test_a_copy_without_room_for_its_record_is_still_a_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = make_src(tmp_path)
+    dest = tmp_path / "movie.mkv"
+    scratch.record_path(dest).mkdir()  # it cannot be written
+    copy_with_progress(src, dest, FakeReporter(), chunk=CHUNK)
+    assert dest.read_bytes() == src.read_bytes()
+    assert not scratch.is_kept_copy(dest)
+
+
+def test_the_record_of_a_copy_goes_with_it_and_takes_no_room(tmp_path: Path) -> None:
+    src = make_src(tmp_path, size=1000)
+    manager = ScratchManager(tmp_path / "scratch", 1500)
+    dest = expected_dest(manager, src)
+    assert manager.reserve(1000, dest)
+    copy_with_progress(src, dest, FakeReporter())
+    assert scratch.record_path(dest).is_file()
+    assert manager.reserve(500)  # to the byte
+    manager.release(dest)
+    assert list(manager.root.iterdir()) == []
+
+
+def _finished_prefetch(manager: ScratchManager, src: Path) -> Prefetcher:
+    prefetcher = Prefetcher(manager, FakeReporter())
+    prefetcher.start(src)
+    for t in threading.enumerate():
+        if t.name.startswith("prefetch"):
+            t.join(10)
+    return prefetcher
+
+
+def test_a_finished_prefetch_can_be_kept_for_a_later_run(tmp_path: Path) -> None:
+    src = make_src(tmp_path, size=1000)
+    manager = ScratchManager(tmp_path / "scratch", 1500)
+    _finished_prefetch(manager, src).cancel(keep=True)
+    dest = expected_dest(manager, src)
+    assert scratch.is_kept_copy(dest)
+    assert manager.reserve(1000, dest)  # its reservation is free again
+
+
+def test_a_prefetch_that_is_kept_before_it_is_whole_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = make_src(tmp_path)
+    manager = ScratchManager(tmp_path / "scratch", 10 * 2**20)
+    reading, go = gate_reads(monkeypatch, src)
+    monkeypatch.setattr(scratch, "_PREFETCH_CHUNK", CHUNK)
+    prefetcher = Prefetcher(manager, FakeReporter())
+    prefetcher.start(src)
+    assert reading.wait(10)
+    canceller = threading.Thread(target=lambda: prefetcher.cancel(keep=True))
+    canceller.start()
+    go.set()
+    canceller.join(10)
+    assert list(manager.root.iterdir()) == []
+    assert manager.reserve(10 * 2**20) is True
+
+
+def test_a_prefetch_that_ends_while_it_checks_an_old_copy_does_not_cost_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = make_src(tmp_path)
+    manager = ScratchManager(tmp_path / "scratch", 10 * 2**20)
+    dest = expected_dest(manager, src)
+    _finished_prefetch(manager, src).cancel(keep=True)
+    reading, go = gate_reads(monkeypatch, dest)
+    monkeypatch.setattr(scratch, "_PREFETCH_CHUNK", CHUNK)
+    prefetcher = Prefetcher(manager, FakeReporter())
+    prefetcher.start(src)
+    assert reading.wait(10)
+    canceller = threading.Thread(target=lambda: prefetcher.cancel(keep=True))
+    canceller.start()
+    go.set()
+    canceller.join(10)
+    assert scratch.is_kept_copy(dest)
+    assert manager.reserve(10 * 2**20, dest)
+
+
+def test_a_library_that_goes_away_does_not_cost_the_copy_that_a_prefetch_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = make_src(tmp_path, size=1000)
+    manager = ScratchManager(tmp_path / "scratch", 1500)
+    _finished_prefetch(manager, src).cancel(keep=True)
+
+    def gone(*_args: Any) -> None:
+        raise OSError(errno.EIO, "the NAS went away")
+
+    monkeypatch.setattr(scratch, "_reused", gone)
+    with pytest.raises(OSError, match="NAS went away"):
+        _finished_prefetch(manager, src).result()
+    assert scratch.is_kept_copy(expected_dest(manager, src))
+    assert manager.reserve(1000, expected_dest(manager, src))
+
+
+def test_a_dead_library_does_not_cost_the_copy_that_a_prefetch_finds(tmp_path: Path) -> None:
+    src = make_src(tmp_path, size=1000)
+    manager = ScratchManager(tmp_path / "scratch", 1500)
+    dest = expected_dest(manager, src)
+    _finished_prefetch(manager, src).cancel(keep=True)
+    src.unlink()
+    with pytest.raises(FileNotFoundError):
+        _finished_prefetch(manager, src).result()
+    assert scratch.is_kept_copy(dest)

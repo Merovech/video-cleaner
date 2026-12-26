@@ -71,7 +71,8 @@ Paused: Heat (1995).mkv (61% encoded, stopped 2026-12-24 07:00); it is carried o
 ```
 
 The next `start` begins with that film and encodes the rest of it. Nothing is asked twice: the CRF
-that was chosen and everything that was encoded are kept in scratch. Three exceptions:
+that was chosen, everything that was encoded and the copy of the original are kept in scratch.
+Three exceptions:
 
 - What cannot be cut off is finished first: the delivery of a film into the completed folder (an
   instant when `scratch_dir` and `completed_dir` are on one drive, else a copy of the file) and a
@@ -262,17 +263,29 @@ All scratch work goes to `scratch_dir\.video-cleaner`, a folder the tool creates
 file. Only that folder is swept and counted toward `scratch_cap_bytes`, so `scratch_dir` may be a
 shared folder; a dedicated folder is still recommended.
 
-Everything in that folder is removed when a file is done and at the start of the next run, except
-the encoded pieces of a film that is to be carried on with (`work-<id>\pieces`, see below). They
-count toward the cap.
+Everything in that folder is removed when a file is done and at the start of the next run, except:
+
+- the encoded pieces of a film that is to be carried on with (`work-<id>\pieces`, see below);
+- the copy of an original whose film is not done with: it was stopped, it is to be tried again, or
+  it was copied ahead and its turn has not come. The copy goes once the film is completed, left
+  alone or flagged.
+
+Both count toward the cap. When there is no room for something else, the copies kept for later are
+removed first, and when scratch is full none stays.
+
+A small `.json` file beside each copy holds the size and modification time of the original and the
+SHA-256 of the copy. Before a copy is used again it is read in full and compared with these (some
+40 seconds for 55 GB on an NVMe drive); one that is damaged, or of another version of the
+original, is made again. The encode is compared with this copy later on, so damage has to be found
+here.
 
 ### Stopping and carrying on
 
 A film is encoded in pieces of two minutes, each a small file in scratch, with a `checkpoint.json`
 beside them. When the film is carried on with:
 
-- The original is copied from the library again and must still have the same size and modification
-  time.
+- The original must still have the same size and modification time. Its copy in scratch is checked
+  (see above) and used again; without one, the original is copied from the library again.
 - Every finished piece must hold exactly the frames that the original has at that place, and the
   last one must decode without an error. A damaged piece and everything after it is encoded again.
 - The encoder starts at the first frame that is missing.
@@ -297,8 +310,8 @@ way picture and sound come from the same file. An MP4 that was cut without encod
 hold a few seconds from before the cut that players skip. That part of the picture is left out, but
 mkvmerge keeps the sound of it.
 
-A paused film always comes first, so a run has to be long enough to get further with it: it copies
-the film, reads its frame times and checks the finished pieces before it encodes on.
+A paused film always comes first, so a run has to be long enough to get further with it: it checks
+the copy, reads its frame times and checks the finished pieces before it encodes on.
 
 ### Reruns
 

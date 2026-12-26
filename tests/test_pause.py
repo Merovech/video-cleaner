@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
 import signal
+import threading
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -19,6 +21,7 @@ from test_runner import (
     START,
     Clock,
     Fakes,
+    _besides_copies,
     _found_subtitle,
     _open_state,
     _plan,
@@ -29,13 +32,13 @@ from test_runner import (
     _status,
     _tool_scratch,
 )
-from video_cleaner import pieces, stopping
+from video_cleaner import pieces, scratch, stopping
 from video_cleaner import runner as runner_module
 from video_cleaner.config import Settings
 from video_cleaner.manifest import read_manifest, write_manifest
 from video_cleaner.mux import NewVideo
 from video_cleaner.runner import RunSummary
-from video_cleaner.scratch import Prefetcher
+from video_cleaner.scratch import Prefetcher, ScratchFull, ScratchManager
 from video_cleaner.state import FileRecord, State, Status, SubtitleStatus
 from video_cleaner.stopping import StopRequested
 from video_cleaner.tools import ToolFailed, ToolNotFound
@@ -88,8 +91,31 @@ def _stop(settings: Settings, state: State, stage: str = "encode_pieces") -> Fak
 
 
 def _kept(settings: Settings) -> list[str]:
-    """What is in scratch, without the name of the work folder."""
-    return [str(Path(*Path(name).parts[2:])) for name in _scratch_files(settings)]
+    """What is in the work folders in scratch, without their names."""
+    parts = [Path(name).parts[1:] for name in _scratch_files(settings)]
+    return [str(Path(*names[1:])) for names in parts if len(names) > 1]
+
+
+def _copies(settings: Settings) -> list[str]:
+    """The names of the films that scratch holds a whole copy of, and of anything half done."""
+    names = [
+        Path(name).parts[-1] for name in _scratch_files(settings) if len(Path(name).parts) == 2
+    ]
+    return sorted(name.split("-", 1)[1] for name in names if not name.endswith(".json"))
+
+
+@pytest.fixture
+def read(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The names of the originals that are read, in this order."""
+    names: list[str] = []
+    real = scratch._copy_verified
+
+    def copy(src: Path, *args: Any) -> Any:
+        names.append(src.name)
+        return real(src, *args)
+
+    monkeypatch.setattr(scratch, "_copy_verified", copy)
+    return names
 
 
 def _nothing(*_args: Any, **_kwargs: Any) -> None: ...
@@ -225,7 +251,7 @@ def test_a_stop_while_waiting_for_the_next_copy_leaves_nothing_of_it(
     limits: list[float | None] = []
     real_cancel = Prefetcher.cancel
 
-    def cancel(self: Prefetcher, timeout: float | None = None) -> None:
+    def cancel(self: Prefetcher, timeout: float | None = None, *, keep: bool = False) -> None:
         cancelled.append(True)
         limits.append(timeout)
         real_cancel(self, timeout)
@@ -238,6 +264,268 @@ def test_a_stop_while_waiting_for_the_next_copy_leaves_nothing_of_it(
     assert cancelled == [True]
     assert limits == [runner_module._PREFETCH_STOP_S]  # a read that hangs is not waited for
     assert _scratch_files(settings) == []
+
+
+# --- the copy of the original ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stop", [StopRequested, KeyboardInterrupt])
+@pytest.mark.parametrize("stage", STAGES[1:])
+def test_a_film_that_was_stopped_is_not_copied_again(
+    settings: Settings, state: State, read: list[str], stage: str, stop: type[BaseException]
+) -> None:
+    src = _film(settings, state)
+    with contextlib.suppress(KeyboardInterrupt):
+        _run(settings, state, _fakes(stage, stop))
+    assert _status(state, src).status is Status.PAUSED
+    assert _copies(settings) == ["a.mkv"]
+    assert _run(settings, state, _fakes()).completed == 1
+    assert read == ["a.mkv"]
+    assert _scratch_files(settings) == []
+
+
+def test_a_film_that_a_crash_cut_off_is_not_copied_again(
+    settings: Settings, state: State, read: list[str]
+) -> None:
+    src = _film(settings, state)
+    _stop(settings, state)
+    state.set_status(src, Status.ENCODING)
+    assert _run(settings, state, _fakes()).completed == 1
+    assert read == ["a.mkv"]
+
+
+def test_a_film_that_a_tool_failed_on_is_not_copied_again(
+    settings: Settings, state: State, read: list[str]
+) -> None:
+    src = _film(settings, state)
+    fakes = Fakes()
+    fakes.fail["encode_full"] = lambda _p: ToolFailed(1, "ffmpeg", None)
+    for _ in range(2):
+        _run(settings, state, fakes)
+        assert _status(state, src).status is Status.RETRY
+        assert _copies(settings) == ["a.mkv"]
+    _run(settings, state, fakes)
+    assert _status(state, src).status is Status.FLAGGED  # done with, for now
+    assert read == ["a.mkv"]
+    assert _scratch_files(settings) == []
+
+
+def test_a_kept_copy_that_was_damaged_is_made_again(
+    settings: Settings, state: State, read: list[str]
+) -> None:
+    """The quality is measured against the copy, so nothing later would notice."""
+    src = _film(settings, state)
+    _stop(settings, state)
+    (copy,) = _tool_scratch(settings).glob("*-a.mkv")
+    copy.write_bytes(bytes(copy.stat().st_size))
+    fakes = _fakes()
+    seen: list[bool] = []
+    fakes.fail["probe"] = lambda p: (
+        seen.append(p.read_bytes() == src.read_bytes()) if p == copy else None
+    )
+    assert _run(settings, state, fakes).completed == 1
+    assert read == ["a.mkv", "a.mkv"]
+    assert seen and all(seen)
+
+
+def _prefetched() -> None:
+    """Wait until the copy of the next film is there."""
+    for thread in threading.enumerate():
+        if thread.name.startswith("prefetch"):
+            thread.join(10)
+
+
+def _stop_with_two_copies(settings: Settings, state: State) -> Path:
+    """A run that is stopped in a.mkv, with b.mkv copied already."""
+    _film(settings, state, "a.mkv", est=900)
+    second = _film(settings, state, "b.mkv", est=100)
+    fakes = _fakes()
+
+    def stop(_p: Path) -> BaseException:
+        _prefetched()
+        return StopRequested()
+
+    fakes.fail["mux"] = stop
+    _run(settings, state, fakes)
+    assert _copies(settings) == ["a.mkv", "b.mkv"]
+    return second
+
+
+@pytest.mark.parametrize("copied", [True, False])
+def test_the_copy_of_a_next_film_that_is_refused_does_not_stay(
+    settings: Settings,
+    state: State,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    copied: bool,
+) -> None:
+    """Its output appears in the completed folder after its copy was started."""
+    _film(settings, state, "a.mkv", est=900)
+    second = _film(settings, state, "b.mkv", est=100)
+    refused = threading.Event()
+    real = scratch._transfer
+
+    def slow(fin: Any, *args: Any) -> Any:
+        if not copied and fin.name.endswith("b.mkv"):
+            refused.wait(10)  # it is still being copied when its turn comes
+        return real(fin, *args)
+
+    monkeypatch.setattr(scratch, "_transfer", slow)
+    fakes = _fakes()
+
+    def output_appears(_p: Path) -> None:
+        if copied:
+            _prefetched()
+        settings.completed_dir.mkdir(parents=True, exist_ok=True)
+        (settings.completed_dir / "b.mkv").write_bytes(b"somebody put this here")
+
+    fakes.fail["mux"] = output_appears
+    finish = runner_module._Runner._finish
+
+    def finished(self: Any, rec: FileRecord, outcome: Any) -> None:
+        finish(self, rec, outcome)
+        if rec.path == second:
+            refused.set()
+
+    monkeypatch.setattr(runner_module._Runner, "_finish", finished)
+    assert _run(settings, state, fakes).flagged == 1
+    assert _scratch_files(settings) == []
+    assert "could not" not in caplog.text
+
+
+def test_a_copy_of_a_film_that_is_no_longer_planned_is_removed(
+    settings: Settings, state: State
+) -> None:
+    _plan(state, _stop_with_two_copies(settings, state), decision="leave_alone", est=0)
+    _run(settings, state, _fakes("copy"))
+    assert _copies(settings) == ["a.mkv"]
+
+
+def test_the_copy_of_a_film_that_is_not_next_after_all_is_kept(
+    settings: Settings, state: State, read: list[str]
+) -> None:
+    _film(settings, state, "a.mkv", est=900)
+    second = _film(settings, state, "b.mkv", est=200)
+    _film(settings, state, "c.mkv", est=100)
+    fakes = _fakes()
+
+    def put_behind(path: Path) -> None:
+        if path.name.endswith("-a.mkv"):
+            _prefetched()
+            _plan(state, second, est=1)
+
+    fakes.fail["search_crf"] = put_behind
+    assert _run(settings, state, fakes).completed == 3
+    searched = [c[1].name.split("-", 1)[1] for c in fakes.calls if c[0] == "search_crf"]
+    assert searched == ["a.mkv", "c.mkv", "b.mkv"]
+    assert read == ["a.mkv", "b.mkv", "c.mkv"]
+
+
+def test_the_copy_of_the_next_film_is_kept_too(
+    settings: Settings, state: State, read: list[str]
+) -> None:
+    _stop_with_two_copies(settings, state)
+    assert _run(settings, state, _fakes()).completed == 2
+    assert read == ["a.mkv", "b.mkv"]
+    assert _scratch_files(settings) == []
+
+
+def test_every_part_of_a_film_is_kept(settings: Settings, state: State, read: list[str]) -> None:
+    parts = [_source(settings, f"Epic/Epic pt{n}.avi") for n in (1, 2)]
+    _plan(state, parts[0], parts=tuple(parts))
+    _plan(state, parts[1], decision="leave_alone", est=0)
+    _run(settings, state, _fakes("probe"))
+    assert _copies(settings) == ["Epic pt1.avi", "Epic pt2.avi"]
+    assert _run(settings, state, _fakes()).completed == 1
+    assert read == ["Epic pt1.avi", "Epic pt2.avi"]
+    assert _scratch_files(settings) == []
+
+
+@pytest.mark.parametrize("why", ["changed", "left alone", "no record"])
+def test_a_copy_that_is_of_no_more_use_is_removed(
+    settings: Settings, state: State, why: str
+) -> None:
+    src = _film(settings, state)
+    _stop(settings, state)
+    assert _copies(settings) == ["a.mkv"]
+    fakes = _fakes()
+    if why == "changed":
+        src.write_bytes(b"another film")
+    elif why == "left alone":
+        fakes.scores = [10.0, 10.0, 10.0]
+    else:
+        (copy,) = _tool_scratch(settings).glob("*-a.mkv")
+        scratch.record_path(copy).unlink()
+        fakes.fail["copy"] = lambda _p: StopRequested()
+    _run(settings, state, fakes)
+    assert _copies(settings) == []
+
+
+def test_half_a_copy_is_removed(settings: Settings, state: State) -> None:
+    _film(settings, state)
+    _stop(settings, state)
+    (copy,) = _tool_scratch(settings).glob("*-a.mkv")
+    copy.with_name(copy.name + ".part").write_bytes(b"half")
+    _run(settings, state, _fakes("copy"))
+    assert _copies(settings) == ["a.mkv"]
+
+
+def test_a_kept_copy_makes_room_for_the_film_that_is_next(tmp_path: Path) -> None:
+    """With room for one film: a copy for later must not end the run, as no copy would."""
+    settings = _settings(tmp_path, scratch_cap_bytes=3500)
+    with _open_state(settings) as state:
+        src = _film(settings, state, "a.mkv")
+        _run(settings, state, _fakes("probe"))
+        assert _copies(settings) == ["a.mkv"]
+        other = _film(settings, state, "b.mkv")
+        summary = _run(settings, state, _fakes(), only=other)
+        assert (summary.completed, summary.stop_reason) == (1, "")
+        assert _status(state, src).status is Status.PAUSED
+        assert _copies(settings) == []
+
+
+def test_a_prefetch_without_room_is_made_up_for_when_its_film_is_next(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, scratch_cap_bytes=3500)
+    with _open_state(settings) as state:
+        for name in ("y.mkv", "z.mkv"):  # two copies that stay for later
+            later = _film(settings, state, name, est=1)
+            _run(settings, state, _fakes("probe"), only=later)
+            state.set_status(later, Status.RETRY)
+        _film(settings, state, "a.mkv", est=900)
+        _film(settings, state, "b.mkv", est=100)
+        fakes = _fakes()
+        room: list[list[str]] = []
+
+        def look(path: Path) -> None:
+            if path.name.endswith("-a.mkv") and not room:
+                _prefetched()
+                room.append(_copies(settings))
+
+        fakes.fail["search_crf"] = look
+        summary = _run(settings, state, fakes)
+        assert room == [["a.mkv", "y.mkv", "z.mkv"]]  # none for b.mkv
+        assert (summary.completed, summary.stop_reason) == (4, "")
+
+
+def test_no_copy_stays_when_scratch_is_full(tmp_path: Path) -> None:
+    """They would be in the way of every later run."""
+    settings = _settings(tmp_path)
+    with _open_state(settings) as state:
+        _film(settings, state, "a.mkv", est=900)
+        _run(settings, state, _fakes("probe"))
+        state.set_status(settings.library_root / "a.mkv", Status.RETRY)
+        _film(settings, state, "b.mkv", est=200)
+        _film(settings, state, "c.mkv", est=100)
+        fakes = _fakes()
+
+        def full(_p: Path) -> BaseException:
+            _prefetched()
+            assert _copies(settings) == ["a.mkv", "b.mkv", "c.mkv"]
+            return ScratchFull("the disk is full")
+
+        fakes.fail["mux"] = full
+        assert _run(settings, state, fakes).stop_reason == "scratch full"
+        assert _copies(settings) == []
 
 
 # --- in which order ----------------------------------------------------------------------------
@@ -336,7 +624,7 @@ def test_an_encode_that_has_to_start_over_is_not_taken_for_a_finished_one(
     changed.version = "ffmpeg version 2"
     _run(settings, state, changed)
     assert _status(state, src).note.startswith("nothing encoded yet")
-    assert _scratch_files(settings) == []
+    assert _besides_copies(settings) == []
 
 
 def test_pieces_that_do_not_match_are_replaced_by_one_pass(
@@ -426,7 +714,7 @@ def test_a_resumed_encode_that_turns_out_wrong_starts_over(
     record = _status(state, src)
     assert (record.status, record.attempts) == (Status.RETRY, 1)
     assert "starts over" in record.note
-    assert _scratch_files(settings) == []
+    assert _besides_copies(settings) == []
 
 
 def test_an_encode_in_one_go_that_fails_verification_is_flagged(
@@ -599,6 +887,8 @@ def test_a_delivery_that_a_crash_cut_off_is_finished_for_a_paused_film_too(
     folder = runner_module._work_folder(settings, rec) / "pieces"
     folder.mkdir(parents=True)
     (folder / "r0-00000.mkv").write_bytes(b"a piece")
+    dest = Prefetcher(ScratchManager(_tool_scratch(settings), 1), RecordingReporter()).dest_for(src)
+    scratch.copy_with_progress(src, dest, RecordingReporter())
     fakes = _fakes()
     _run(settings, state, fakes)
     assert _status(state, src).status is Status.COMPLETED
@@ -785,7 +1075,7 @@ def test_a_tool_that_fails_costs_the_pieces_only_when_it_fails_again(
     _run(settings, state, fakes)
     twice = _status(state, src)
     assert (twice.status, twice.attempts) == (Status.RETRY, 2)
-    assert _scratch_files(settings) == []
+    assert _besides_copies(settings) == []
     _run(settings, state, fakes)
     assert _status(state, src).status is Status.FLAGGED
 
