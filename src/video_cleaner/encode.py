@@ -29,9 +29,15 @@ _log = logging.getLogger(__name__)
 
 # The CRF search samples these two CRFs ...
 SEARCH_CRFS: tuple[int, int] = (20, 24)
-# ... over this many windows of this length.
+# ... over this many windows of this length, and over the windows of the quality guard.
 SAMPLE_WINDOW_COUNT = 3
 SAMPLE_WINDOW_S = 30.0
+# The post-encode quality guard scores this many windows of this length.
+GUARD_WINDOW_COUNT = 4
+GUARD_WINDOW_S = 20.0
+# The search wants the guard's floors reached by this much. A window scores the same as a sample
+# and in the finished film to within 0.01 (measured on a real film at preset slow).
+GUARD_MARGIN = 0.1
 # ffprobe prints packet times with 6 decimals; window bounds are compared with this slack.
 _TIME_EPSILON_S = 1e-6
 
@@ -256,6 +262,25 @@ def sample_windows(duration_s: float, count: int, length_s: float) -> list[tuple
     return spans
 
 
+def guard_windows(duration_s: float) -> list[tuple[float, float]]:
+    """The `sample_windows` that the quality guard scores in the finished film."""
+    return sample_windows(duration_s, GUARD_WINDOW_COUNT, GUARD_WINDOW_S)
+
+
+def search_windows(
+    duration_s: float, count: int = SAMPLE_WINDOW_COUNT, length_s: float = SAMPLE_WINDOW_S
+) -> list[tuple[float, float]]:
+    """The windows of the CRF search: *count* of *length_s* and those of the quality guard.
+
+    Scenes of one film differ by several VMAF points. A search that never saw the guard's scenes
+    can pick a CRF the guard then refuses, after hours of encoding. A window that is in both (a
+    film shorter than one) comes once.
+    """
+    return list(
+        dict.fromkeys([*sample_windows(duration_s, count, length_s), *guard_windows(duration_s)])
+    )
+
+
 def build_packet_sizes_cmd(tools: Tools, src: Path, start_s: float, length_s: float) -> list[str]:
     """ffprobe argument list listing the packets of the first video stream in a window.
 
@@ -393,6 +418,36 @@ def choose_crf(points: Sequence[tuple[int, float]], target: float, lo: int, hi: 
     return interpolate_crf(points, target, lo, hi)
 
 
+def highest_crf_reaching(
+    points: Sequence[tuple[int, float]], floor: float, lo: int, hi: int
+) -> int:
+    """The highest CRF within [*lo*, *hi*] that still scores *floor*, from two sampled points.
+
+    `choose_crf` aims at a target and takes the nearest CRF; this keeps to a limit, so it rounds
+    down. The ``(crf, vmaf)`` points are joined by a straight line, also followed past them.
+    Below the floor at both gives *lo*.
+    """
+    (crf_a, vmaf_a), (crf_b, vmaf_b) = sorted(points)
+    if max(vmaf_a, vmaf_b) < floor:
+        return lo
+    slope = (vmaf_b - vmaf_a) / (crf_b - crf_a)
+    reaching = (crf for crf in range(hi, lo, -1) if vmaf_a + slope * (crf - crf_a) >= floor)
+    return next(reaching, lo)
+
+
+def _guard_crf(scores: Sequence[tuple[int, Sequence[float]]], settings: Settings) -> int:
+    """The highest CRF at which the quality guard passes, from its windows' ``(crf, scores)``."""
+    lo, hi = settings.crf_min, settings.crf_max
+    means = [(crf, sum(values) / len(values)) for crf, values in scores]
+    limits = [highest_crf_reaching(means, settings.guard_mean_floor + GUARD_MARGIN, lo, hi)]
+    for window in range(len(scores[0][1])):
+        points = [(crf, values[window]) for crf, values in scores]
+        limits.append(
+            highest_crf_reaching(points, settings.guard_worst_floor + GUARD_MARGIN, lo, hi)
+        )
+    return min(limits)
+
+
 def fit_log_size(sizes: Sequence[tuple[int, int]], crf: int) -> float:
     """Size at *crf* from a straight line through log(size) against CRF of two samples.
 
@@ -442,26 +497,30 @@ def search_crf(
 ) -> CrfSearchResult:
     """Find the per-file CRF that reaches ``settings.vmaf_target``.
 
-    The `sample_windows` of ``info.path`` (the scratch copy) are encoded at each of
+    The `search_windows` of ``info.path`` (the scratch copy) are encoded at each of
     `SEARCH_CRFS` with the real encode's preset and pixel format; each encoded window is scored
     with `quality.vmaf_mean` against the same window of the source and the scores are averaged
     per CRF. `choose_crf` turns the two points into the CRF (clamped to
-    ``settings.crf_min..crf_max``). The projected saving comes from the windows' byte totals: a
+    ``settings.crf_min..crf_max``); it is lowered to the highest CRF at which the scenes of the
+    quality guard pass it. The projected saving comes from the windows' byte totals: a
     straight line through log(size) against CRF (`fit_log_size`) evaluated at the chosen CRF,
     scaled to the file by `project_file_saving`; ``extrapolated`` says when the CRF lies
-    outside the sampled ones. *window_count* and *window_length_s* exist for tests.
+    outside the sampled ones. *window_count* and *window_length_s*, of the windows that are not
+    the guard's, exist for tests.
 
     Raises `EncodeError` when there is no window, a window has no video or a sample is empty,
     `VmafError` for an unusable score and `ToolFailed` when a tool fails. Samples are deleted
     from *workdir* once measured.
     """
-    spans = sample_windows(info.duration_s, window_count, window_length_s)
+    spans = search_windows(info.duration_s, window_count, window_length_s)
     if not spans:
         raise EncodeError(f"{info.path.name}: no sample windows (duration {info.duration_s!r} s)")
     workdir.mkdir(parents=True, exist_ok=True)
     windows = measure_windows(tools, info.path, spans, reporter)
     points: list[tuple[int, float]] = []
     sizes: list[tuple[int, int]] = []
+    guarded = [spans.index(span) for span in guard_windows(info.duration_s)]
+    guard_scores: list[tuple[int, list[float]]] = []
     for crf in SEARCH_CRFS:
         encodes = encode_windows(tools, settings, info.path, crf, windows, workdir, reporter)
         try:
@@ -482,8 +541,10 @@ def search_crf(
                 with contextlib.suppress(OSError):  # they go with the folder
                     enc.encoded.unlink(missing_ok=True)
         points.append((crf, sum(scores) / len(scores)))
+        guard_scores.append((crf, [scores[i] for i in guarded]))
         sizes.append((crf, sum(enc.encoded_bytes for enc in encodes)))
-    chosen = choose_crf(points, settings.vmaf_target, settings.crf_min, settings.crf_max)
+    wanted = choose_crf(points, settings.vmaf_target, settings.crf_min, settings.crf_max)
+    chosen = min(wanted, _guard_crf(guard_scores, settings))
     source_bytes = sum(w.source_bytes for w in windows)
     saving = project_file_saving(
         info.size,
@@ -503,10 +564,11 @@ def search_crf(
         source_bytes=source_bytes,
     )
     _log.info(
-        "%s: CRF search %s -> CRF %d%s, projected saving %.1f%%",
+        "%s: CRF search %s -> CRF %d%s%s, projected saving %.1f%%",
         info.path.name,
         ", ".join(f"CRF {c}: VMAF {v:.2f}" for c, v in points),
         chosen,
+        f" (lowered from {wanted} for the quality guard)" if chosen < wanted else "",
         " (size extrapolated)" if result.extrapolated else "",
         saving * 100,
     )

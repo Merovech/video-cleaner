@@ -24,6 +24,8 @@ from video_cleaner.encode import (
     choose_crf,
     encode_full,
     fit_log_size,
+    guard_windows,
+    highest_crf_reaching,
     interpolate_crf,
     parse_packet_bytes,
     pick_windows,
@@ -386,6 +388,35 @@ def test_sample_windows_cut_to_the_end_of_the_film() -> None:
     assert sample_windows(float("nan"), 3, 30.0) == []
 
 
+def test_guard_windows_are_four_of_20_s_and_none_of_an_unusable_film() -> None:
+    assert guard_windows(1000.0) == sample_windows(1000.0, 4, 20.0)
+    assert guard_windows(0.0) == []
+
+
+@pytest.mark.parametrize(
+    ("points", "floor", "crf"),
+    [
+        (((20, 96.0), (24, 94.0)), 93.0, 24),  # above it at both: the ceiling
+        (((20, 94.5), (24, 91.5)), 93.0, 22),  # exactly at 22
+        (((20, 90.0), (24, 84.0)), 88.0, 21),  # at 21.33: rounded down, 22 would miss it
+        (((20, 90.0), (24, 81.0)), 88.0, 20),  # at 20.89: the nearest CRF would miss it
+        (((20, 92.9), (24, 88.0)), 93.0, 16),  # below it at both: the lowest, not a guess
+        (((20, 88.0), (24, 90.0)), 89.0, 24),  # noise: no slope to follow
+        (((24, 91.5), (20, 94.5)), 93.0, 22),  # in any order
+    ],
+)
+def test_highest_crf_reaching(
+    points: tuple[tuple[int, float], ...], floor: float, crf: int
+) -> None:
+    assert highest_crf_reaching(points, floor, 16, 24) == crf
+
+
+def test_highest_crf_reaching_follows_the_line_past_the_samples() -> None:
+    # 0.25 per CRF: 93 is reached up to CRF 28, although both samples are above it
+    assert highest_crf_reaching(((20, 95.0), (24, 94.0)), 93.0, 16, 30) == 28
+    assert highest_crf_reaching(((20, 95.0), (24, 94.0)), 93.0, 16, 23) == 23
+
+
 def test_packet_sizes_cmd_reads_only_the_window_of_the_first_video() -> None:
     cmd = build_packet_sizes_cmd(_tools(), Path("D:/s/a [1].mkv"), 600.0, 30.0)
     assert cmd[0] == str(_tools().ffprobe)
@@ -465,6 +496,7 @@ class FakeTools:
         # encoded bytes per second of window, per CRF (CRF 20 is twice the size of CRF 24)
         self.rate = {20: 200, 22: 141, 24: 100}
         self.vmaf = {20: 96.0, 24: 94.0}
+        self.scene_vmaf: dict[float, dict[int, float]] = {}  # by the start of the window
         self.source_rate = 1000  # source video bytes per second
         self.fail_crf: int | None = None
         self.vmaf_calls: list[dict[str, Any]] = []
@@ -503,7 +535,7 @@ class FakeTools:
     ) -> float:
         self.vmaf_calls.append({"distorted": distorted, "reference": reference, **kw})
         crf = int(distorted.name.split("crf")[1].split("-")[0])
-        return self.vmaf[crf]
+        return self.scene_vmaf.get(kw["reference_start_s"], self.vmaf)[crf]
 
 
 FFPROBE = Path("C:/tools/ffprobe.exe")
@@ -530,27 +562,26 @@ def test_search_crf_samples_two_crfs_and_interpolates(fake: FakeTools, tmp_path:
     assert result.points == ((20, 96.0), (24, 94.0))
     assert result.crf == 22
     assert result.extrapolated is False
-    assert result.windows == tuple((round(s, 3), 30.0) for s in pick_windows(1000.0))
-    # 3 windows x 30 s: 90 s sampled, 90 000 source video bytes
-    assert result.source_bytes == 90_000
-    assert result.sample_bytes == ((20, 18_000), (24, 9_000))
+    assert result.windows == (*sample_windows(1000.0, 3, 30.0), *guard_windows(1000.0))
+    # 3 windows x 30 s and the guard's 4 x 20 s: 170 s sampled, 170 000 source video bytes
+    assert result.source_bytes == 170_000
+    assert result.sample_bytes == ((20, 34_000), (24, 17_000))
     # ~1 MB of video in the 1 MB file; at CRF 22 ~141 bytes/s -> ~0.1414 of the video
     assert result.projected_saving == pytest.approx(1 - 0.1414, abs=0.002)
 
     encodes = [c for c in fake.calls if c[0] == str(FFMPEG)]
-    assert len(encodes) == 6
+    assert len(encodes) == 14
     for cmd in encodes:
         assert cmd[1] == "-nostdin"
         assert cmd[cmd.index("-i") + 1] == str(info.path)
         assert _contains_run(cmd, ["-preset", "slow"])
         assert _contains_run(cmd, ["-pix_fmt", "yuv420p10le"])
         assert Path(cmd[-1]).parent == work
-    assert len([c for c in fake.calls if c[0] == str(FFPROBE)]) == 3  # once per window
+    assert len([c for c in fake.calls if c[0] == str(FFPROBE)]) == 7  # once per window
     # each encoded window is scored against the same window of the source
     for call in fake.vmaf_calls:
         assert call["reference"] == info.path
-        assert call["reference_length_s"] == 30.0
-        assert call["reference_start_s"] in [s for s, _ in result.windows]
+        assert (call["reference_start_s"], call["reference_length_s"]) in result.windows
     assert any("CRF 20" in s for s in reporter.stages)
     assert reporter.updates and reporter.updates[0].percent == pytest.approx(50.0)
     assert not list(work.glob("*.mkv"))  # the samples are removed once measured
@@ -571,7 +602,62 @@ def test_search_crf_short_windows_parameter(fake: FakeTools, tmp_path: Path) -> 
     result = search_crf(
         info, _tools(), _settings(), tmp_path / "w", RecordingReporter(), window_length_s=2.0
     )
-    assert [length for _, length in result.windows] == [2.0, 2.0, 2.0]
+    assert [length for _, length in result.windows] == [2.0, 2.0, 2.0, 20.0, 20.0, 20.0, 20.0]
+
+
+def _scenes(
+    fake: FakeTools, duration_s: float, search: dict[int, float], *guard: dict[int, float]
+) -> None:
+    """The search's own scenes score *search*; the guard's four score *guard* (one: all four)."""
+    fake.vmaf = search
+    scenes = guard_windows(duration_s)
+    each = guard * len(scenes) if len(guard) == 1 else guard
+    fake.scene_vmaf = {start: v for (start, _), v in zip(scenes, each, strict=True)}
+
+
+def _searched_crf(fake: FakeTools, tmp_path: Path, **settings: Any) -> int:
+    info = _media(tmp_path / "m.mkv", 1000.0)
+    chosen = dataclasses.replace(_settings(), **settings)
+    return search_crf(info, _tools(), chosen, tmp_path / "w", RecordingReporter()).crf
+
+
+def test_the_scenes_of_the_guard_count_towards_the_target(fake: FakeTools, tmp_path: Path) -> None:
+    # the search's own scenes reach 95 at CRF 24; with the guard's the film is at 94.6 there
+    _scenes(fake, 1000.0, {20: 97.0, 24: 95.5}, {20: 96.0, 24: 94.0})
+    assert _searched_crf(fake, tmp_path) == 23
+    # and easy scenes of the guard allow what the search's own scenes would not
+    _scenes(fake, 1000.0, {20: 96.0, 24: 94.0}, {20: 98.0, 24: 96.0})
+    assert _searched_crf(fake, tmp_path) == 24
+
+
+def test_the_crf_is_lowered_until_the_guard_would_pass(
+    fake: FakeTools, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The mean of all scenes reaches the target at CRF 24, the guard's own scenes do not."""
+    _scenes(fake, 1000.0, {20: 99.9, 24: 99.5}, {20: 95.0, 24: 91.8})
+    with caplog.at_level("INFO"):
+        assert _searched_crf(fake, tmp_path) == 22
+    assert "lowered from 24 for the quality guard" in caplog.text
+
+
+def test_a_guard_that_would_only_just_pass_is_not_trusted(fake: FakeTools, tmp_path: Path) -> None:
+    _scenes(fake, 1000.0, {20: 99.9, 24: 99.5}, {20: 95.0, 24: 93.05})
+    assert _searched_crf(fake, tmp_path) == 23
+
+
+def test_one_hard_scene_of_the_guard_lowers_the_crf(fake: FakeTools, tmp_path: Path) -> None:
+    easy = {20: 99.0, 24: 98.0}
+    _scenes(fake, 1000.0, easy, easy, easy, {20: 90.0, 24: 84.0}, easy)
+    assert _searched_crf(fake, tmp_path) == 21  # 88 is reached at CRF 21.3
+    assert _searched_crf(fake, tmp_path, guard_worst_floor=80.0) == 24
+
+
+def test_a_guard_that_passes_leaves_the_crf_alone(
+    fake: FakeTools, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("INFO"):
+        assert _searched_crf(fake, tmp_path) == 22
+    assert "quality guard" not in caplog.text
 
 
 def test_search_crf_vmaf_below_target_at_both_clamps_to_crf_min(
@@ -691,7 +777,7 @@ def test_real_search_crf_and_encode_full(tmp_path: Path) -> None:
     assert [crf for crf, _ in result.points] == [20, 24]
     assert all(50.0 < vmaf <= 100.0 for _, vmaf in result.points)
     assert 0.0 < result.projected_saving < 1.0  # a CRF 12 x264 source shrinks a lot
-    assert len(result.windows) == 2
+    assert len(result.windows) == 3  # and the guard's one window of so short a clip
 
     dst = work / "video.mkv"
     encode_full(info, tools, settings, result.crf, dst, RecordingReporter())

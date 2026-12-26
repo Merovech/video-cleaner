@@ -57,14 +57,30 @@ def test_version_is_a_string() -> None:
     assert video_cleaner.__version__
 
 
-@pytest.mark.parametrize("cmd", ["survey", "calibrate", "run", "subs resolve"])
-def test_long_commands_offer_a_progress_flag(cmd: str) -> None:
+def _help(cmd: str) -> str:
     # CI sets colour variables, so the help may carry ANSI styling that splits "--progress".
     result = CliRunner().invoke(
         app, [*cmd.split(), "--help"], env={"COLUMNS": "200", "NO_COLOR": "1"}
     )
     assert result.exit_code == 0
-    text = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+    return re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+
+
+@pytest.mark.parametrize("cmd", ["start", "run"])
+def test_the_stop_time_is_said_to_stop_in_the_middle_of_a_film(cmd: str) -> None:
+    text = _help(cmd)
+    assert "Stop at this time of day (HH:MM), in the middle of a film too" in text
+    assert "Stop after N hours, in the middle of a film too" in text
+    assert "no new file" not in text
+
+
+def test_a_lookup_finishes_its_file_at_the_stop_time() -> None:
+    assert "Start no new file after this time of day (HH:MM)" in _help("subs resolve")
+
+
+@pytest.mark.parametrize("cmd", ["survey", "calibrate", "run", "subs resolve"])
+def test_long_commands_offer_a_progress_flag(cmd: str) -> None:
+    text = _help(cmd)
     assert "--progress" in text
     assert "auto" in text and "rich" in text and "plain" in text
 

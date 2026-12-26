@@ -238,9 +238,6 @@ def mux(
     _run_mkvmerge(tools, cmd, output, reporter, cwd)
 
 
-# The post-encode guard scores this many windows of this length.
-GUARD_WINDOW_COUNT = 4
-GUARD_WINDOW_S = 20.0
 # A window at a point where the encode was carried on starts this much before it.
 _JOINT_LEAD_S = 1.0
 # Two encodes of the same window differ by less than this; a wrong picture costs far more.
@@ -259,12 +256,12 @@ def guard_window_scores(
     """VMAF of each guard window of the muxed *output* against *source* (the scratch copy).
 
     *spans* are the windows, (start, length) counted from the start of *source*. Without them
-    `encode.sample_windows` picks up to `GUARD_WINDOW_COUNT` of about `GUARD_WINDOW_S` (fewer
-    and shorter for a short film). The same window of both files is scored with
-    `quality.vmaf_mean`. One score per window, for `quality.evaluate_guard`.
+    they are the `encode.guard_windows`, which the CRF search has sampled too. The same window
+    of both files is scored with `quality.vmaf_mean`. One score per window, for
+    `quality.evaluate_guard`.
     """
     if spans is None:
-        spans = encode.sample_windows(source.duration_s, GUARD_WINDOW_COUNT, GUARD_WINDOW_S)
+        spans = encode.guard_windows(source.duration_s)
     # A frame has the same time in both, but ffmpeg counts from where a file starts, and an added
     # subtitle can start before everything else. Only Matroska times are kept as they are.
     moved_s = 0.0
@@ -514,7 +511,10 @@ def _joint_spans(resumed_at_s: Sequence[float], duration_s: float) -> list[tuple
     """The guard windows, (start, length), that show the points where an encode was carried on."""
     starts = [max(0.0, at - _JOINT_LEAD_S) for at in resumed_at_s]
     return [
-        (round(start, 3), round(max(_JOINT_LEAD_S, min(GUARD_WINDOW_S, duration_s - start)), 3))
+        (
+            round(start, 3),
+            round(max(_JOINT_LEAD_S, min(encode.GUARD_WINDOW_S, duration_s - start)), 3),
+        )
         for start in starts
     ]
 
