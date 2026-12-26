@@ -83,10 +83,15 @@ ProgressOption = Annotated[
 ]
 UntilOption = Annotated[
     str | None,
+    typer.Option("--until", help="Stop at this time of day (HH:MM), in the middle of a film too."),
+]
+LookupUntilOption = Annotated[
+    str | None,
     typer.Option("--until", help="Start no new file after this time of day (HH:MM)."),
 ]
 MaxHoursOption = Annotated[
-    float | None, typer.Option("--max-hours", help="Start no new file after N hours.")
+    float | None,
+    typer.Option("--max-hours", help="Stop after N hours, in the middle of a film too."),
 ]
 OnlyOption = Annotated[
     Path | None, typer.Option("--path", help="Only process this file or folder.")
@@ -842,7 +847,7 @@ def subs_resolve(
     limit: Annotated[
         int | None, typer.Option("--limit", help="Look up at most N files this time.")
     ] = None,
-    until: UntilOption = None,
+    until: LookupUntilOption = None,
     path: Annotated[Path | None, typer.Option("--path", help="Only this file or folder.")] = None,
     config: ConfigOption = None,
     verbose: VerboseOption = 0,
