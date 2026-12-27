@@ -27,7 +27,7 @@ import os
 import shutil
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
@@ -62,9 +62,16 @@ class ScratchFull(Exception):
     """The scratch volume ran out of space, or the scratch cap would be exceeded."""
 
 
+class DiskFull(ScratchFull):
+    """It is the disk that ran out of space, whatever the scratch cap allows."""
+
+
 class ScratchNotOurs(Exception):
     """The tool folder exists, is not empty and lacks the marker: it is not ours to use."""
 
+
+#: What a run leaves free on the disk that scratch is on, for the system and other programs.
+LEFT_FREE_BYTES = 10 * 10**9
 
 TOOL_FOLDER = ".video-cleaner"
 MARKER_NAME = "video-cleaner-scratch.marker"
@@ -72,6 +79,14 @@ _MARKER_TEXT = (
     "This folder is video-cleaner's scratch area. Everything in it may be deleted by "
     "video-cleaner at any time.\n"
 )
+
+
+def free_bytes(folder: Path) -> int:
+    """The free space on the disk of *folder*, which need not exist yet."""
+    folder = folder.absolute()
+    while not folder.exists() and folder.parent != folder:
+        folder = folder.parent
+    return shutil.disk_usage(folder).free
 
 
 def tool_scratch(scratch_dir: Path) -> Path:
@@ -279,7 +294,7 @@ def _copy(
             return _copy_verified(src, dest, part, reporter, chunk, cancelled)
         except OSError as exc:
             if _is_disk_full(exc):
-                raise ScratchFull(f"scratch is full while copying {src}: {exc}") from exc
+                raise DiskFull(f"scratch is full while copying {src}: {exc}") from exc
             raise
     except BaseException:
         # Both file handles are closed by now, so the partial can be removed on Windows too.
@@ -306,14 +321,29 @@ def copy_with_progress(
     return _copy(src, dest, reporter, chunk, stop_time_has_come)
 
 
+def _written(keys: Sequence[str], files: Iterable[tuple[str, int]]) -> dict[str | None, int]:
+    """The bytes of *files* that belong to each of *keys* (the file, what is beside it, or all in
+    a folder of that name); under None those that belong to none."""
+    owner = {key + suffix: key for key in keys for suffix in ("", *_COMPANIONS)}
+    found: dict[str | None, int] = dict.fromkeys((*keys, None), 0)
+    for name, size in files:
+        inside = (key for key in keys if name.startswith(key + os.sep))
+        found[owner.get(name) or next(inside, None)] += size
+    return found
+
+
 class ScratchManager:
-    """Keeps the scratch folder under a byte cap. Thread-safe.
+    """Keeps the scratch folder under a byte cap, and the disk from filling up. Thread-safe.
 
     ``reserve`` counts what is already promised (reservations, in memory) plus what is on disk
     under *root* (so leftovers from an earlier process count). Pass the file's final *path* to
     ``reserve`` so that the file and what belongs to it (its ``.part``, its record) are not
     counted a second time once they are written (the path of a folder covers everything in it); a
     reservation without a path is counted on top of whatever is on disk.
+
+    The disk must also have room for all that is promised and not written yet, with
+    `LEFT_FREE_BYTES` to spare: finished films or other programs may need more of it than the cap
+    knows of.
     """
 
     def __init__(self, root: Path, cap_bytes: int) -> None:
@@ -340,24 +370,37 @@ class ScratchManager:
     def _committed(self, new: str | None) -> int:
         """What is promised or on disk, without what is at *new* (about to be reserved)."""
         keys = [*self._bound, *([] if new is None else [new])]
-        covered = {*keys, *(key + suffix for key in keys for suffix in _COMPANIONS)}
-        folders = tuple(key + os.sep for key in keys)
-        untracked = sum(
-            size
-            for key, size in self._files()
-            if key not in covered and not key.startswith(folders)
-        )
-        return sum(self._bound.values()) + self._unbound + untracked
+        written = _written(keys, self._files())
+        return sum(self._bound.values()) + self._unbound + written[None]
+
+    def _still_to_write(self, size: int, new: str | None) -> int:
+        """What the disk has yet to take: all that is promised, and *size* bytes at *new*."""
+        wanted = {**self._bound, **({} if new is None else {new: size})}
+        written = _written(list(wanted), self._files())
+        to_come = sum(max(0, promised - written[key]) for key, promised in wanted.items())
+        return to_come + self._unbound + (size if new is None else 0)
+
+    def disk_free(self) -> int:
+        """The free space on the disk that scratch is on."""
+        return free_bytes(self.root)
+
+    def _disk_has_room(self, size: int, key: str | None) -> bool:
+        return self._still_to_write(size, key) + LEFT_FREE_BYTES <= self.disk_free()
+
+    def disk_has_room(self, size: int, path: Path | None = None) -> bool:
+        """Whether the disk could take *size* more bytes (at *path*), whatever the cap says."""
+        with self._lock:
+            return self._disk_has_room(size, None if path is None else _key(path))
 
     def reserve(self, size: int, path: Path | None = None) -> bool:
-        """Atomically claim *size* bytes; False if that would exceed the cap."""
+        """Atomically claim *size* bytes; False if that would exceed the cap or the disk."""
         if size < 0:
             raise ValueError(f"cannot reserve a negative size: {size}")
         with self._lock:
             key = _key(path) if path is not None else None
             if key is not None and key in self._bound:
                 raise ValueError(f"{path} is already reserved")
-            if self._committed(key) + size > self.cap_bytes:
+            if self._committed(key) + size > self.cap_bytes or not self._disk_has_room(size, key):
                 return False
             if key is None:
                 self._unbound += size

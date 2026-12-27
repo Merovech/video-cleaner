@@ -94,6 +94,7 @@ from video_cleaner.quality import VmafError
 from video_cleaner.scratch import (
     MARKER_NAME,
     CopyResult,
+    DiskFull,
     Prefetcher,
     ScratchFull,
     ScratchManager,
@@ -136,6 +137,7 @@ from video_cleaner.verify import Timing, VerifyResult, verify_output
 _log = logging.getLogger(__name__)
 
 STOP_SCRATCH_FULL = "scratch full"
+STOP_DISK_FULL = "the disk is full; make room on it, for example by moving finished films out of"
 STOP_LIBRARY_UNREACHABLE = "library unreachable"
 STOP_MANIFEST_UNREADABLE = "manifest unreadable"
 STOP_MANIFEST_NOT_WRITABLE = "manifest not writable"
@@ -949,6 +951,9 @@ class _Runner:
             _log.info("scratch is full: the copy of the next file is given up for now")
             self.drop_prefetch()
             reserved = self.scratch.reserve(size, path)
+        if not reserved and not self.scratch.disk_has_room(size, path):
+            free = gib(self.scratch.disk_free())
+            raise DiskFull(f"no room on the disk for {path.name} ({gib(size)}; {free} free)")
         if not reserved:
             raise ScratchFull(
                 f"no room in scratch for {path.name} ({size} bytes, cap "
@@ -1696,6 +1701,8 @@ class _Runner:
         except ScratchFull as exc:
             outcome = self._no_room(rec, work, f"scratch full: {exc}")
             stop = STOP_SCRATCH_FULL
+            if isinstance(exc, DiskFull):
+                stop = f"{STOP_DISK_FULL} {self.settings.completed_dir}: {exc}"
             # What is kept would be in the way of the next run too.
             self.drop_prefetch(_PREFETCH_STOP_S)
             self._drop_kept_copies()

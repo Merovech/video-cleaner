@@ -66,7 +66,14 @@ from video_cleaner.runner import (
     run_queue,
 )
 from video_cleaner.scratch import CopyResult, ScratchFull, SourceChanged, copy_with_progress
-from video_cleaner.state import FileRecord, State, Status, SubtitleRecord, SubtitleStatus
+from video_cleaner.state import (
+    WAITING,
+    FileRecord,
+    State,
+    Status,
+    SubtitleRecord,
+    SubtitleStatus,
+)
 from video_cleaner.tools import (
     ToolFailed,
     ToolNotFound,
@@ -1049,6 +1056,39 @@ def test_scratch_cap_counts_as_scratch_full(tmp_path: Path) -> None:
         assert summary.stop_reason == "scratch full"
         assert "copy" not in fakes.names()
         assert _status(state, src).status is Status.RETRY
+
+
+def _disk_with(monkeypatch: pytest.MonkeyPatch, room: int) -> None:
+    """A disk with *room* bytes for scratch, which what is written there comes off."""
+
+    def free(folder: Path) -> int:
+        used = sum(p.stat().st_size for p in folder.rglob("*") if p.is_file())
+        return scratch_module.LEFT_FREE_BYTES + room - used
+
+    monkeypatch.setattr(scratch_module, "free_bytes", free)
+
+
+def test_a_full_disk_stops_the_run_and_costs_no_film_an_attempt(
+    settings: Settings, state: State, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _source(settings, "a.avi", size=10_000)
+    _plan(state, src)
+    _disk_with(monkeypatch, 24_000)  # the copy, the encode (half of that) and the output: 25000
+
+    summary = _run(settings, state, Fakes())
+
+    assert summary.stop_reason.startswith("the disk is full")
+    assert str(settings.completed_dir) in summary.stop_reason
+    rec = _status(state, src)
+    assert rec.status in WAITING and rec.attempts == 0
+
+
+def test_a_disk_with_just_enough_room(
+    settings: Settings, state: State, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _plan(state, _source(settings, "a.avi", size=10_000))
+    _disk_with(monkeypatch, 31_000)  # (and a little for the records beside them)
+    assert _run(settings, state, Fakes()).completed == 1
 
 
 def test_tool_not_found_stops_the_run(settings: Settings, state: State) -> None:

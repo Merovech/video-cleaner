@@ -10,7 +10,7 @@ import keyring
 import keyring.backends.fail
 import pytest
 
-from video_cleaner import power
+from video_cleaner import power, scratch
 from video_cleaner.consolefmt import ConsoleLogHandler, set_active_console
 from video_cleaner.logging_setup import LOGGER_NAME, _reset_registered_secrets
 
@@ -19,6 +19,12 @@ from video_cleaner.logging_setup import LOGGER_NAME, _reset_registered_secrets
 def _no_real_power_state(monkeypatch: pytest.MonkeyPatch) -> None:
     """`keep_awake` never reaches SetThreadExecutionState in tests (tests may re-patch it)."""
     monkeypatch.setattr(power, "_set_execution_state", lambda flags: None)
+
+
+@pytest.fixture(autouse=True)
+def _plenty_of_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test depends on how full this machine's disk is (tests may re-patch it)."""
+    monkeypatch.setattr(scratch, "free_bytes", lambda _folder: 10**15)
 
 
 @pytest.fixture(autouse=True)

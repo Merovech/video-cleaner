@@ -6,6 +6,7 @@ import errno
 import hashlib
 import os
 import re
+import shutil
 import threading
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -28,6 +29,7 @@ from video_cleaner.scratch import (
 )
 
 CHUNK = 64 * 1024
+REAL_FREE_BYTES = scratch.free_bytes  # (every test runs with a fake one)
 
 
 class FakeReporter:
@@ -499,6 +501,68 @@ def test_reserve_is_atomic_across_threads(tmp_path: Path) -> None:
 
     assert granted.count(True) == 10
     assert granted.count(False) == 22
+
+
+def _disk(monkeypatch: pytest.MonkeyPatch, manager: ScratchManager, room: int) -> None:
+    """A disk that has *room* bytes for scratch; what is written to scratch comes off them."""
+    total = room + scratch.LEFT_FREE_BYTES + manager.used_bytes()
+    monkeypatch.setattr(scratch, "free_bytes", lambda _folder: total - manager.used_bytes())
+
+
+def test_reserve_refuses_more_than_the_disk_has(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = ScratchManager(tmp_path / "scratch", 10**12)
+    _disk(monkeypatch, manager, 100)
+
+    assert manager.reserve(101) is False
+    assert manager.reserve(60, manager.root / "a.mkv") is True
+    assert manager.reserve(41) is False  # nothing is written yet, but it is promised
+    assert manager.reserve(40) is True
+
+
+def test_what_is_written_already_is_not_asked_of_the_disk_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = ScratchManager(tmp_path / "scratch", 10**12)
+    _disk(monkeypatch, manager, 100)
+    copy, pieces = manager.root / "a.mkv", manager.root / "work" / "pieces"
+    assert manager.reserve(60, copy) is True
+
+    copy.write_bytes(b"x" * 60)
+    assert manager.reserve(41) is False
+    pieces.mkdir(parents=True)
+    (pieces / "r1.mkv").write_bytes(b"x" * 30)  # a paused encode is carried on with
+    assert manager.reserve(41, pieces) is False
+    assert manager.reserve(40, pieces) is True
+
+
+def test_the_disk_is_what_ran_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = ScratchManager(tmp_path / "scratch", 1000)
+    _disk(monkeypatch, manager, 100)
+    assert manager.disk_has_room(100) is True
+    assert manager.disk_has_room(101) is False
+
+
+def test_the_free_space_is_that_of_the_folders_disk(tmp_path: Path) -> None:
+    free = REAL_FREE_BYTES(tmp_path / "not" / "there" / "yet")
+    assert abs(free - shutil.disk_usage(tmp_path).free) < 10**9
+
+
+def test_a_full_disk_while_copying_is_a_full_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "a.mkv"
+    src.write_bytes(b"x" * CHUNK)
+    dest = tmp_path / "scratch" / "a.mkv"
+    dest.parent.mkdir()
+
+    def full(_count: int) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    patch_open(monkeypatch, dest.with_name("a.mkv.part"), on_write=full)
+    with pytest.raises(scratch.DiskFull):
+        copy_with_progress(src, dest, FakeReporter())
 
 
 # --- Prefetcher ---------------------------------------------------------------------------

@@ -12,7 +12,7 @@ from typing import Annotated, NoReturn
 
 import typer
 
-from video_cleaner import attended, logarchive, planning, power
+from video_cleaner import attended, logarchive, moving, planning, power
 from video_cleaner import calibrate as _calibrate
 from video_cleaner import credentials as _credentials
 from video_cleaner import doctor as doctor_mod
@@ -131,6 +131,82 @@ def doctor(
     )
     if any(c.required and not c.ok for c in checks):
         raise typer.Exit(code=1)
+
+
+@app.command("export")
+def export_(
+    target: Annotated[
+        Path, typer.Argument(help="The file to write, for example in a folder on the NAS.")
+    ],
+    config: ConfigOption = None,
+) -> None:
+    """Write the plan and all progress to one file, for `import` on another machine."""
+    settings = _load(config)
+    try:
+        done = moving.export_state(settings, target)
+    except moving.MoveError as exc:
+        _fail(str(exc))
+    print_tagged(
+        Level.OK,
+        f"Exported {counted(done.films, 'film')} and {counted(done.subtitles, 'subtitle')} to "
+        f"{done.path} ({done.size / 2**20:.1f} MiB). It holds the names of your films, but no "
+        "credentials.",
+    )
+    for folder in done.left_out:
+        print_tagged(
+            Level.WARN,
+            f"your subtitle folder {folder} is not in the library, so the other machine will not "
+            "look there; add it to local_subtitle_dirs there if it can reach it",
+        )
+    _say("On the other machine: setup.ps1 -MoveFile <this file>")
+
+
+@app.command("import")
+def import_(
+    source: Annotated[Path, typer.Argument(help="A file made by `export` on the other machine.")],
+    data_dir: Annotated[
+        Path,
+        typer.Option("--data-dir", help="Folder for films in progress and finished ones."),
+    ],
+    library: Annotated[
+        Path | None,
+        typer.Option("--library", help="The library's path on this machine, if it has another."),
+    ] = None,
+) -> None:
+    """Set this machine up with the work of another one (a file made by `export`)."""
+    try:
+        done = moving.import_state(source, data_dir, library=library)
+    except moving.MoveError as exc:
+        _fail(str(exc))
+    if done.already_here:
+        print_tagged(Level.OK, f"{source} was imported already; nothing was changed")
+        return
+    if done.old_config is not None:
+        print_tagged(Level.INFO, f"The config that was here is now {done.old_config}")
+    if done.not_there:
+        one = len(done.not_there) == 1
+        print_tagged(
+            Level.WARN,
+            f"{counted(len(done.not_there), 'film')} {'is' if one else 'are'} not in the library "
+            f"as {'it was' if one else 'they were'} surveyed (changed, renamed or gone):",
+        )
+        for path in done.not_there[:MAX_LISTED_FLAGGED]:
+            _say(f"  {path}")
+        if len(done.not_there) > MAX_LISTED_FLAGGED:
+            _say(f"  ... {len(done.not_there) - MAX_LISTED_FLAGGED} more")
+    if done.short_of:
+        print_tagged(
+            Level.WARN,
+            f"the largest film needs {gib(done.short_of)} more free disk space than there is; a "
+            "run stops when it comes to a film that has no room",
+        )
+    print_tagged(
+        Level.OK,
+        f"Imported: {counted(done.to_encode, 'film')} to encode, {done.to_remux} to remux, "
+        f"{counted(done.subtitles, 'subtitle')}; library {done.library}; the plan is "
+        f"{'accepted' if done.plan_accepted else 'not accepted yet (`start` does that)'}",
+    )
+    _say("Next: uv run video-cleaner start")
 
 
 def _fail(message: str) -> NoReturn:
