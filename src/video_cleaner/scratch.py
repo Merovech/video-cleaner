@@ -6,6 +6,11 @@ complete and the source is seen unchanged, so a file at its final name is always
 verified copy. Any failure (NAS drop, disk full, source changed, Ctrl+C) removes the partial
 file and is re-raised for the caller to record.
 
+A copy can stay for a later run. A small file beside it (`record_path`) says what it is a copy
+of, with its SHA-256. The next time it is asked for, it is read in full and compared with that,
+which is much faster than the library. It has to be: the quality of an encode is measured against
+the copy, so nothing later would notice a damaged one (after a power cut, say).
+
 Everything the tool puts in scratch lives in a dedicated subfolder,
 ``<scratch_dir>/.video-cleaner``, created by the tool with a marker file (`prepare_tool_scratch`).
 Sweeps, the size cap and all work folders are confined to it, so a ``scratch_dir`` that is a
@@ -16,6 +21,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -24,8 +30,10 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 from video_cleaner import stopping
+from video_cleaner.atomicio import read_bytes_capped
 from video_cleaner.paths import is_under
 from video_cleaner.paths import name_key as _key
 from video_cleaner.progress import Progress, Reporter
@@ -34,6 +42,9 @@ _log = logging.getLogger(__name__)
 
 _MIB = 2**20
 _PART_SUFFIX = ".part"
+_RECORD_SUFFIX = ".json"
+_COMPANIONS = (_PART_SUFFIX, _RECORD_SUFFIX)  # what there can be beside a copy
+_RECORD_MAX_BYTES = 4096
 _REPORT_INTERVAL_S = 0.1  # at most ~10 progress updates per second
 _PREFETCH_CHUNK = 8 * _MIB
 _JOIN_POLL_S = 0.2
@@ -103,6 +114,40 @@ class CopyResult:
     sha256: str
 
 
+def _beside(path: Path, suffix: str) -> Path:
+    return path.with_name(path.name + suffix)
+
+
+def record_path(dest: Path) -> Path:
+    """The file that says what the copy at *dest* is a copy of."""
+    return _beside(dest, _RECORD_SUFFIX)
+
+
+def _write_record(dest: Path, source: os.stat_result, sha256: str) -> None:
+    """Best effort: a copy without a (whole) record is a copy that is made again."""
+    record = {"size": source.st_size, "mtime_ns": source.st_mtime_ns, "sha256": sha256}
+    try:
+        record_path(dest).write_text(json.dumps(record), encoding="utf-8")
+    except OSError as exc:
+        _log.warning("%s cannot be kept for a later run: %s", dest, exc)
+
+
+def _read_record(dest: Path) -> dict[str, object] | None:
+    """The record of the copy at *dest*, or None if there is no whole one of that size."""
+    try:
+        data = read_bytes_capped(record_path(dest), _RECORD_MAX_BYTES, regular_only=True)
+        record = json.loads(data or b"")
+        size = os.stat(dest).st_size
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) and record.get("size") == size else None
+
+
+def is_kept_copy(dest: Path) -> bool:
+    """Whether a copy is at *dest* that can be used again, once its content has been checked."""
+    return _read_record(dest) is not None
+
+
 def _is_disk_full(exc: OSError) -> bool:
     return exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) in _WIN_DISK_FULL
 
@@ -111,7 +156,7 @@ def _remove_quietly(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
     except OSError as exc:
-        _log.warning("could not remove partial file %s: %s", path, exc)
+        _log.warning("could not remove %s: %s", path, exc)
 
 
 def _report(reporter: Reporter, copied: int, total: int, elapsed_s: float) -> None:
@@ -120,6 +165,68 @@ def _report(reporter: Reporter, copied: int, total: int, elapsed_s: float) -> No
     eta = max(0, total - copied) / rate if rate else None
     note = f"{rate / _MIB:.0f} MB/s" if rate else ""
     reporter.update(Progress(percent=percent, fps=None, speed=None, eta_s=eta, note=note))
+
+
+def _transfer(
+    fin: IO[bytes],
+    fout: IO[bytes] | None,
+    total: int,
+    reporter: Reporter,
+    chunk: int,
+    cancelled: Callable[[], bool] | None,
+) -> tuple[int, str]:
+    """Read *fin* to its end, into *fout* if there is one: the bytes read and their SHA-256."""
+    digest = hashlib.sha256()
+    copied = 0
+    reported = -1
+    started = last_report = _monotonic()
+    while True:
+        if cancelled is not None and cancelled():
+            raise _Cancelled
+        data = fin.read(chunk)
+        if not data:
+            break
+        digest.update(data)
+        if fout is not None:
+            fout.write(data)
+        copied += len(data)
+        now = _monotonic()
+        if now - last_report >= _REPORT_INTERVAL_S:
+            last_report = now
+            reported = copied
+            _report(reporter, copied, total, now - started)
+    if reported != copied:
+        _report(reporter, copied, total, _monotonic() - started)
+    return copied, digest.hexdigest()
+
+
+def _reused(
+    src: Path,
+    dest: Path,
+    reporter: Reporter,
+    chunk: int,
+    cancelled: Callable[[], bool] | None,
+) -> CopyResult | None:
+    """The copy of *src* that is at *dest* already, or None if there is none that is right."""
+    record = _read_record(dest)
+    if record is None:
+        return None
+    source = src.stat()
+    if (source.st_size, source.st_mtime_ns) != (record.get("size"), record.get("mtime_ns")):
+        _log.info("the copy of %s in scratch is of another version of it", src)
+        return None
+    reporter.stage(f"check the copy in scratch: {src.name}")
+    try:
+        with open(dest, "rb") as fin:
+            size, sha256 = _transfer(fin, None, source.st_size, reporter, chunk, cancelled)
+    except OSError as exc:  # (the local disk's fault, not the library's)
+        _log.warning("the copy of %s in scratch cannot be read, it is copied again: %s", src, exc)
+        return None
+    if (size, sha256) != (source.st_size, record.get("sha256")):
+        _log.warning("the copy of %s in scratch is damaged; it is copied again", src)
+        return None
+    _log.info("%s is not copied again: the copy in scratch is whole", src)
+    return CopyResult(dest=dest, size=size, sha256=sha256)
 
 
 def _copy_verified(
@@ -132,27 +239,8 @@ def _copy_verified(
 ) -> CopyResult:
     before = src.stat()
     total = before.st_size
-    digest = hashlib.sha256()
-    copied = 0
-    reported = -1
-    started = last_report = _monotonic()
     with open(src, "rb") as fin, open(part, "wb") as fout:
-        while True:
-            if cancelled is not None and cancelled():
-                raise _Cancelled
-            data = fin.read(chunk)
-            if not data:
-                break
-            digest.update(data)
-            fout.write(data)
-            copied += len(data)
-            now = _monotonic()
-            if now - last_report >= _REPORT_INTERVAL_S:
-                last_report = now
-                reported = copied
-                _report(reporter, copied, total, now - started)
-    if reported != copied:
-        _report(reporter, copied, total, _monotonic() - started)
+        copied, sha256 = _transfer(fin, fout, total, reporter, chunk, cancelled)
 
     after = src.stat()
     if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
@@ -168,7 +256,8 @@ def _copy_verified(
             f"copy size mismatch for {src}: source {total}, read {copied}, written {written}",
         )
     os.replace(part, dest)
-    return CopyResult(dest=dest, size=total, sha256=digest.hexdigest())
+    _write_record(dest, before, sha256)
+    return CopyResult(dest=dest, size=total, sha256=sha256)
 
 
 def _copy(
@@ -178,7 +267,13 @@ def _copy(
     chunk: int,
     cancelled: Callable[[], bool] | None,
 ) -> CopyResult:
-    part = dest.with_name(dest.name + _PART_SUFFIX)
+    kept = _reused(src, dest, reporter, chunk, cancelled)
+    if kept is not None:
+        return kept
+    reporter.stage(f"copy: {src.name}")
+    part = _beside(dest, _PART_SUFFIX)
+    for old in (record_path(dest), dest):  # the new copy takes its room
+        _remove_quietly(old)
     try:
         try:
             return _copy_verified(src, dest, part, reporter, chunk, cancelled)
@@ -195,12 +290,13 @@ def _copy(
 def copy_with_progress(
     src: Path, dest: Path, reporter: Reporter, *, chunk: int = 8 * _MIB
 ) -> CopyResult:
-    """Copy *src* to *dest* with progress, a SHA-256 of the bytes read and a size check.
+    """Copy *src* to *dest* with progress, a SHA-256 of the bytes read and a size check. A copy
+    that is there already, of *src* as it is now, is checked instead and stays.
 
     Raises `SourceChanged` if the source's size or mtime differs after the copy, `ScratchFull`
     if the destination volume is full, and re-raises anything else. On any error (including
     KeyboardInterrupt and `StopRequested`, which is checked between chunks) the partial file is
-    removed and *dest* is never created or replaced.
+    removed and *dest* is not created; a copy that was being checked stays.
     """
 
     def stop_time_has_come() -> bool:
@@ -215,9 +311,9 @@ class ScratchManager:
 
     ``reserve`` counts what is already promised (reservations, in memory) plus what is on disk
     under *root* (so leftovers from an earlier process count). Pass the file's final *path* to
-    ``reserve`` so that the file and its ``.part`` are not counted a second time once they are
-    written (the path of a folder covers everything in it); a reservation without a path is
-    counted on top of whatever is on disk.
+    ``reserve`` so that the file and what belongs to it (its ``.part``, its record) are not
+    counted a second time once they are written (the path of a folder covers everything in it); a
+    reservation without a path is counted on top of whatever is on disk.
     """
 
     def __init__(self, root: Path, cap_bytes: int) -> None:
@@ -244,7 +340,7 @@ class ScratchManager:
     def _committed(self, new: str | None) -> int:
         """What is promised or on disk, without what is at *new* (about to be reserved)."""
         keys = [*self._bound, *([] if new is None else [new])]
-        covered = {*keys, *(key + _PART_SUFFIX for key in keys)}
+        covered = {*keys, *(key + suffix for key in keys for suffix in _COMPANIONS)}
         folders = tuple(key + os.sep for key in keys)
         untracked = sum(
             size
@@ -276,8 +372,8 @@ class ScratchManager:
             self._bound.pop(_key(path), None)
 
     def release(self, path: Path) -> None:
-        """Delete *path*, a file (and its ``.part``) or a folder, and free its reservation.
-        Missing is fine.
+        """Delete *path*, a file (with its ``.part`` and its record) or a folder, and free its
+        reservation. Missing is fine.
 
         Refuses anything outside the scratch root: this is the only place that deletes a
         caller-supplied path, and it must never reach the library.
@@ -294,7 +390,8 @@ class ScratchManager:
             if path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)
             path.unlink(missing_ok=True)
-            Path(path).with_name(Path(path).name + _PART_SUFFIX).unlink(missing_ok=True)
+            for suffix in _COMPANIONS:
+                _beside(path, suffix).unlink(missing_ok=True)
             if key in self._bound:
                 del self._bound[key]
             else:
@@ -304,6 +401,7 @@ class ScratchManager:
 class _Job:
     def __init__(self) -> None:
         self.cancel = threading.Event()
+        self.keep = True  # what is whole in scratch, when it ends without a result
         self.thread: threading.Thread | None = None
         self.dest: Path | None = None
         self.result: CopyResult | None = None
@@ -338,8 +436,9 @@ class Prefetcher:
 
     One prefetch at a time: after ``start`` the outcome must be collected with ``result`` (which
     re-raises whatever went wrong in the thread) or dropped with ``cancel`` before the next
-    ``start``. A failed or cancelled prefetch leaves nothing in scratch and holds no reservation;
-    a successful one keeps its reservation until ``scratch.release(result.dest)``.
+    ``start``. A failed or cancelled prefetch holds no reservation and leaves nothing half done in
+    scratch; a copy that was whole before it stays, unless ``cancel`` is to remove it. A successful
+    one keeps its reservation until ``scratch.release(result.dest)`` (or ``keep``).
     """
 
     def __init__(self, scratch: ScratchManager, reporter: Reporter) -> None:
@@ -379,10 +478,16 @@ class Prefetcher:
         except BaseException as exc:
             job.error = exc  # handed to result(); never swallowed
             if job.dest is not None:
-                try:
-                    self._scratch.release(job.dest)
-                except OSError as cleanup_exc:
-                    _log.warning("could not clean up %s: %s", job.dest, cleanup_exc)
+                self._give_back(job.dest, job.keep)
+
+    def _give_back(self, dest: Path, keep: bool) -> None:
+        if keep:
+            self._scratch.keep(dest)
+            return
+        try:
+            self._scratch.release(dest)
+        except OSError as exc:
+            _log.warning("could not clean up %s: %s", dest, exc)
 
     def result(self) -> CopyResult:
         """Wait for the prefetch and return its result, re-raising any error from the thread.
@@ -406,8 +511,9 @@ class Prefetcher:
             raise RuntimeError("the prefetch finished without a result")
         return job.result
 
-    def cancel(self, timeout: float | None = None) -> None:
-        """Best effort: stop the copy, remove what it wrote and free its reservation.
+    def cancel(self, timeout: float | None = None, *, keep: bool = False) -> None:
+        """Best effort: stop the copy, remove it and free its reservation. With *keep*, a copy
+        that is whole stays for a later run.
 
         The copy notices between chunks, so a read stalled on a dead NAS only stops when the
         read returns. With a *timeout* that expires first, the thread cleans up after itself
@@ -418,6 +524,7 @@ class Prefetcher:
             job = self._job
         if job is None or job.thread is None:
             return
+        job.keep = keep
         job.cancel.set()
         _join(job.thread, timeout, _never if timeout is not None else stopping.check)
         if job.thread.is_alive():
@@ -426,4 +533,4 @@ class Prefetcher:
             if self._job is job:
                 self._job = None
         if job.result is not None:
-            self._scratch.release(job.result.dest)
+            self._give_back(job.result.dest, keep)

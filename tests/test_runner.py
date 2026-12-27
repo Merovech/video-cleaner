@@ -237,6 +237,14 @@ def _scratch_files(settings: Settings) -> list[str]:
     )
 
 
+def _besides_copies(settings: Settings) -> list[str]:
+    """`_scratch_files` without the whole copies of the originals, which stay for the next turn
+    of a file that is not done with, and their records."""
+    names = _scratch_files(settings)
+    copies = {n for n in names if scratch_module.is_kept_copy(settings.scratch_dir / n)}
+    return [n for n in names if n.removesuffix(".json") not in copies]
+
+
 def _tool_scratch(settings: Settings) -> Path:
     """The tool-owned scratch folder, created and marked the way a run would."""
     return scratch_module.prepare_tool_scratch(settings.scratch_dir)
@@ -980,7 +988,7 @@ def test_tool_failed_log_is_kept_out_of_scratch(settings: Settings, state: State
     assert len(kept) == 1
     assert str(kept[0]) in note
     assert kept[0].read_text(encoding="utf-8") == "mkvmerge: error\n"
-    assert _scratch_files(settings) == []
+    assert _besides_copies(settings) == []
 
 
 def test_copy_oserror_retries_and_continues(settings: Settings, state: State) -> None:
@@ -1351,7 +1359,7 @@ def test_keyboard_interrupt_pauses_the_file_and_cleans(settings: Settings, state
     with pytest.raises(KeyboardInterrupt):
         _run(settings, state, fakes)
     assert _status(state, src).status is Status.PAUSED
-    assert all("pieces" in name for name in _scratch_files(settings))  # only the chosen CRF
+    assert all("pieces" in name for name in _besides_copies(settings))  # only the chosen CRF
     # the next run finishes it
     summary = _run(settings, state, Fakes())
     assert summary.completed == 1
@@ -1471,7 +1479,7 @@ def test_run_stops_in_the_middle_of_a_file_at_the_deadline(
     assert _status(state, paths[1]).status is Status.PENDING
     assert _status(state, paths[2]).status is Status.PENDING
     # a prefetch of the next file is dropped; only the chosen CRF stays
-    assert [Path(name).name for name in _scratch_files(settings)] == [CHECKPOINT]
+    assert [Path(name).name for name in _besides_copies(settings)] == [CHECKPOINT]
 
 
 def test_deadline_already_passed_starts_nothing(settings: Settings, state: State) -> None:
@@ -1705,7 +1713,7 @@ def test_manifest_write_failure_removes_output(
     assert summary.stop_reason.startswith("manifest not writable: ")
     assert _status(state, src).status is Status.RETRY
     assert _status(state, other).status is Status.PENDING
-    assert _scratch_files(settings) == []
+    assert _besides_copies(settings) == []
     assert not (settings.completed_dir / "a.mkv").exists()
     assert not list(settings.completed_dir.rglob("*.part"))
 
@@ -2022,7 +2030,7 @@ def test_manifest_turning_corrupt_mid_run_stops(
     assert _status(state, a).status is Status.RETRY
     assert _status(state, b).status is Status.PENDING
     assert not (settings.completed_dir / "a.mkv").exists()
-    assert _scratch_files(settings) == []
+    assert _besides_copies(settings) == []
 
 
 def test_combined_name_colliding_with_library_file_is_flagged(
@@ -3030,7 +3038,7 @@ def test_a_cache_file_changed_between_the_check_and_the_staging_is_caught(
     assert record.status is Status.RETRY and record.note == STALE_NOTE
     assert _subtitle_of(state, rec).status is SubtitleStatus.WANTED
     assert not (settings.completed_dir / "a.mkv").exists()
-    assert _scratch_files(settings) == []
+    assert _besides_copies(settings) == []
 
 
 def test_an_unusable_subtitle_title_flags_the_file(settings: Settings, state: State) -> None:
@@ -3076,7 +3084,7 @@ def test_a_mux_failure_keeps_the_subtitle_found_and_retries_the_file(
     assert _status(state, src).status is Status.RETRY
     assert _status(state, src).attempts == 1
     assert _subtitle_of(state, rec).status is SubtitleStatus.FOUND
-    assert _scratch_files(settings) == []
+    assert _besides_copies(settings) == []
 
 
 def test_ctrl_c_during_the_mux_leaves_no_staged_subtitle_behind(
@@ -3089,7 +3097,7 @@ def test_ctrl_c_during_the_mux_leaves_no_staged_subtitle_behind(
     fakes.fail["mux"] = lambda p: KeyboardInterrupt()
     with pytest.raises(KeyboardInterrupt):
         _run(settings, state, fakes)
-    assert [Path(name).name for name in _scratch_files(settings)] == [CHECKPOINT]
+    assert [Path(name).name for name in _besides_copies(settings)] == [CHECKPOINT]
     assert cache.read_bytes() == SRT_BYTES
     assert _subtitle_of(state, rec).status is SubtitleStatus.FOUND
     assert not (settings.completed_dir / "a.mkv").exists()

@@ -24,10 +24,12 @@ without one: it is left alone or flagged, and nothing is delivered.
 
 The stop time and Ctrl+C end a run at any point but during a delivery (`stopping`). The file in
 progress becomes PAUSED, and its encoded pieces stay in scratch for the next run; a crash is found
-and treated the same way when the next run starts.
+and treated the same way when the next run starts. The copy of an original stays until its file is
+done with (delivered, left alone, flagged or stale), however many runs that takes, unless scratch
+is full.
 
 A verified output is moved to the completed folder and recorded in ``manifest.csv``; scratch is
-released after every file, whatever happened (but for a paused one). The library is never written:
+released after every file that is done with. The library is never written:
 every output path lives under ``scratch_dir`` or ``completed_dir``, and a run refuses to start if
 any of them is under ``library_root``.
 
@@ -98,8 +100,10 @@ from video_cleaner.scratch import (
     ScratchNotOurs,
     SourceChanged,
     copy_with_progress,
+    is_kept_copy,
     is_tool_scratch,
     prepare_tool_scratch,
+    record_path,
     tool_scratch,
 )
 from video_cleaner.state import (
@@ -441,13 +445,19 @@ class _Outcome:
     def keeps_pieces(self) -> bool:
         return self.keep or self.status is Status.PAUSED
 
+    @property
+    def keeps_copies(self) -> bool:
+        """The file has another turn coming."""
+        return self.status in WAITING
+
 
 @dataclass
 class _Work:
     """Scratch owned by the file in progress, released whatever happens (a paused file keeps
-    its `pieces`)."""
+    its `pieces`, and one that is not done with its `copies`)."""
 
     workdir: Path
+    copies: tuple[Path, ...]  # where the copies of its original (all parts of it) are, or would be
     reserved: list[Path] = field(default_factory=list)
 
     @property
@@ -933,6 +943,8 @@ class _Runner:
 
     def _reserve(self, size: int, path: Path, work: _Work) -> None:
         reserved = self.scratch.reserve(size, path)
+        if not reserved and self._drop_kept_copies(work.copies):
+            reserved = self.scratch.reserve(size, path)
         if not reserved and self.prefetched is not None:
             _log.info("scratch is full: the copy of the next file is given up for now")
             self.drop_prefetch()
@@ -949,17 +961,50 @@ class _Runner:
             self.reporter.stage(f"waiting for prefetch: {src.name}")
             try:
                 result = self.prefetcher.result()
+            except ScratchFull as exc:
+                self.prefetched = None
+                _log.info("%s is copied now, the prefetch had no room: %s", src.name, exc)
             except Exception:
                 self.prefetched = None
                 raise  # (after a stop it is still in flight: `drop_prefetch` ends it)
-            self.prefetched = None
-            work.reserved.append(result.dest)
-            return result.dest
+            else:
+                self.prefetched = None
+                work.reserved.append(result.dest)
+                return result.dest
         dest = self.prefetcher.dest_for(src)
         self._reserve(size, dest, work)
-        self.reporter.stage(f"copy: {src.name}")
         self.pipeline.copy(src, dest, self.reporter)
         return dest
+
+    def _copies(self, rec: FileRecord) -> tuple[Path, ...]:
+        return tuple(self.prefetcher.dest_for(src) for src in rec.parts or (rec.path,))
+
+    def _copies_needed(self) -> set[Path]:
+        """Where the copies of all files that are not done with are, or would be."""
+        return {copy for rec in self.state.records(*WAITING) for copy in self._copies(rec)}
+
+    def _work_for(self, rec: FileRecord) -> _Work:
+        return _Work(_work_folder(self.settings, rec), self._copies(rec))
+
+    def _drop_kept_copies(self, but: Sequence[Path] = ()) -> bool:
+        """Remove the copies kept for later, but for those at *but* and the one that is being
+        prefetched. True if there were any."""
+        busy = {*but, self._prefetching()}
+        dropped = False
+        for path in list(self.scratch_root.iterdir()):
+            if _COPY_NAME.fullmatch(path.name) and path not in busy and is_kept_copy(path):
+                try:
+                    self.scratch.release(path)
+                except OSError as exc:
+                    _log.warning("could not remove scratch file %s: %s", path, exc)
+                    continue
+                _log.info("scratch is full: removed %s, it is copied again when needed", path)
+                dropped = True
+        return dropped
+
+    def _prefetching(self) -> Path | None:
+        """Where the copy is that is made in the background and was not collected yet."""
+        return None if self.prefetched is None else self.prefetcher.dest_for(self.prefetched)
 
     def _start_prefetch(self) -> None:
         if self.prefetched is not None:
@@ -981,9 +1026,12 @@ class _Runner:
         self.prefetcher.start(src)
         self.prefetched = src
 
-    def drop_prefetch(self, timeout: float | None = None) -> None:
+    def drop_prefetch(self, timeout: float | None = None, *, keep: bool = False) -> None:
+        """End the prefetch. With *keep*, its copy stays if it is whole and still needed."""
         if self.prefetched is not None:
-            self.prefetcher.cancel(timeout)  # (a stop can end the wait: then it is still ours)
+            keep = keep and self._prefetching() in self._copies_needed()
+            # (a stop can end the wait: then it is still ours)
+            self.prefetcher.cancel(timeout, keep=keep)
             self.prefetched = None
 
     def _unreserve(self, path: Path, work: _Work, *, remove: bool) -> None:
@@ -995,10 +1043,15 @@ class _Runner:
         if path in work.reserved:
             work.reserved.remove(path)
 
-    def _release(self, work: _Work, *, keep_pieces: bool = False) -> None:
-        for path in list(work.reserved):
+    def _release(
+        self, work: _Work, *, keep_pieces: bool = False, keep_copies: bool = False
+    ) -> None:
+        kept = (*((work.pieces,) if keep_pieces else ()), *(work.copies if keep_copies else ()))
+        for path in dict.fromkeys((*work.reserved, *work.copies)):
+            if path == self._prefetching():
+                continue  # it may be in use; `drop_prefetch` sees to it
             try:
-                self._unreserve(path, work, remove=not (keep_pieces and path == work.pieces))
+                self._unreserve(path, work, remove=path not in kept)
             except OSError as exc:
                 _log.warning("could not remove scratch file %s: %s", path, exc)
         try:
@@ -1009,13 +1062,19 @@ class _Runner:
     def sweep(self) -> None:
         """Remove everything a killed run left in the tool scratch folder (and nothing else).
 
-        Copies (partial or whole: a kept copy is never reused), work folders and calibration
-        work all go; only the pieces of files that can be carried on with stay. A folder without
-        the tool's marker is never swept.
+        Copies, work folders and calibration work all go; only the pieces of files that can be
+        carried on with stay, and the whole copies of files that are not done with. A folder
+        without the tool's marker is never swept.
         """
         unfinished = {
             _work_folder(self.settings, rec).name
             for rec in self.state.records(Status.PAUSED, Status.RETRY)
+        }
+        needed = {
+            name
+            for copy in self._copies_needed()
+            if is_kept_copy(copy)
+            for name in (copy.name, record_path(copy).name)
         }
         root = self.scratch_root
         if not is_tool_scratch(root):  # pragma: no cover - prepare_tool_scratch marks it
@@ -1029,7 +1088,7 @@ class _Runner:
                     elif _WORK_NAME.fullmatch(entry.name):
                         shutil.rmtree(entry.path)
                         _log.info("removed leftover scratch folder %s", entry.path)
-                elif _COPY_NAME.fullmatch(entry.name):
+                elif _COPY_NAME.fullmatch(entry.name) and entry.name not in needed:
                     os.unlink(entry.path)
                     _log.info("removed leftover scratch file %s", entry.path)
             except OSError as exc:
@@ -1068,7 +1127,7 @@ class _Runner:
         saved = sum(entry.original_sizes) - entry.completed_size
         note = f"{entry.action}: saved {saved} bytes ({RECOVERED_NOTE})"
         self._finish(rec, _Outcome(Status.COMPLETED, note, saved))
-        self._release(_Work(_work_folder(self.settings, rec)))  # its pieces, if it was paused
+        self._release(self._work_for(rec))  # its copy, and its pieces if it was paused
 
     def _delivery_interrupted(self, entry: ManifestEntry) -> bool:
         """True if a killed run left the record of exactly this *entry*'s original unfinished.
@@ -1605,10 +1664,10 @@ class _Runner:
         if self.prefetched is not None and name_key(self.prefetched) not in {
             name_key(p) for p in sources
         }:
-            self.drop_prefetch()
+            self.drop_prefetch(keep=True)
         if rec.status is Status.PAUSED or _encoded_before(rec):
             report_done(_log, self.reporter, f"Resuming: {rec.path.name} ({rec.note})")
-        work = _Work(_work_folder(self.settings, rec))
+        work = self._work_for(rec)
         try:
             target = self._precheck(rec)
         except _Refused as exc:
@@ -1637,6 +1696,9 @@ class _Runner:
         except ScratchFull as exc:
             outcome = self._no_room(rec, work, f"scratch full: {exc}")
             stop = STOP_SCRATCH_FULL
+            # What is kept would be in the way of the next run too.
+            self.drop_prefetch(_PREFETCH_STOP_S)
+            self._drop_kept_copies()
         except _ManifestTrouble as exc:
             outcome = self._put_off(work, str(exc))
             stop = str(exc)
@@ -1666,8 +1728,12 @@ class _Runner:
         finally:
             # Without an outcome (Ctrl+C in one of the handlers above) the record is as a crash
             # leaves it, and the next run finds out what the pieces are good for.
-            keep = outcome is None or self._final(rec, outcome).keeps_pieces
-            self._release(work, keep_pieces=keep)
+            final = None if outcome is None else self._final(rec, outcome)
+            self._release(
+                work,
+                keep_pieces=final is None or final.keeps_pieces,
+                keep_copies=final is None or final.keeps_copies,
+            )
         self._finish(rec, outcome)
         return stop
 
@@ -1828,6 +1894,6 @@ def _run_locked(
         _log.info("stop time reached (%s)", deadline)
     finally:
         # A read that hangs on a dead library must not hold up the end; what it leaves in
-        # scratch is swept by the next run.
-        runner.drop_prefetch(_PREFETCH_STOP_S)
+        # scratch is swept by the next run, unless it is a whole copy.
+        runner.drop_prefetch(_PREFETCH_STOP_S, keep=True)
     return runner.summary(stopped_by_deadline, stop_reason)
