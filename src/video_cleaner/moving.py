@@ -17,6 +17,8 @@ The database names files by their full path, so an import rewrites the paths: th
 when it has another name there (`W:\\movies`, ``\\\\nas\\media\\movies``), and those of the subtitle
 cache always. The plan stays accepted: only paths changed.
 
+If the old machine shares its list (`shared`), so does the new one, as a machine of its own.
+
 An import checks everything first and never replaces work that is there. The database comes last, so
 an import that broke off left no database and can simply be repeated.
 """
@@ -42,7 +44,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from video_cleaner import planning
+from video_cleaner import planning, shared
 from video_cleaner.atomicio import read_bytes_capped, write_bytes_atomic
 from video_cleaner.calibrate import CALIBRATION_TXT
 from video_cleaner.config import (
@@ -72,7 +74,7 @@ from video_cleaner.state import (
 )
 from video_cleaner.subtitles.cache import cache_key
 
-_FORMAT = 1
+_FORMAT = 2  # 2: with the shared list, which an older version would not know to use
 _INFO = "move.json"
 _STATE = "state.db"
 _SUBTITLES = "subtitles/"
@@ -91,6 +93,7 @@ _OWN_SETTINGS = frozenset(
         "subtitle_cache_dir",
         "scratch_cap_bytes",
         "local_subtitle_dirs",
+        "shared_list_dir",
     }
 )
 #: A film needs room for its copy, its encode and the output: at most three times its size.
@@ -108,6 +111,7 @@ class Exported:
     subtitles: int  # found ones
     size: int
     left_out: tuple[Path, ...]  # folders with own subtitles that are not in the library
+    shared: bool  # whether the other machine will know which films this one has
 
 
 @dataclass(frozen=True)
@@ -133,6 +137,11 @@ def _real_path(path: Path) -> Path:
 def _rebased(path: Path, old: Path, new: Path) -> Path:
     """*path* with *old*, a folder it is in, replaced by *new*; any other path as it is."""
     return new / os.path.relpath(path, old) if name_under(path, old) else path
+
+
+def _names(folder: Path) -> list[str]:
+    """What another machine may reach *folder* by, the best name first."""
+    return [str(name) for name in dict.fromkeys((folder, _real_path(folder)))]
 
 
 # --- export --------------------------------------------------------------------------------
@@ -196,11 +205,12 @@ def export_state(settings: Settings, target: Path) -> Exported:
         for folder in settings.local_subtitle_dirs:
             inside = name_under(folder, settings.library_root)
             (in_library if inside else left_out).append(folder)
-        names = dict.fromkeys((settings.library_root, _real_path(settings.library_root)))
+        shared_list = settings.shared_list_dir
         info: dict[str, object] = {
             "format": _FORMAT,
             "id": uuid.uuid4().hex,
-            "library": [str(name) for name in names],
+            "library": _names(settings.library_root),
+            "shared_list": [] if shared_list is None else _names(shared_list),
             "subtitle_dirs": [str(folder) for folder in in_library],
             "settings": _traveling_settings(settings),
         }
@@ -211,7 +221,7 @@ def export_state(settings: Settings, target: Path) -> Exported:
         raise MoveError(str(exc)) from exc
     except (OSError, sqlite3.Error) as exc:
         raise MoveError(f"the export failed: {exc}") from exc
-    return Exported(target, films, found, len(data), tuple(left_out))
+    return Exported(target, films, found, len(data), tuple(left_out), shared_list is not None)
 
 
 # --- the file ------------------------------------------------------------------------------
@@ -221,6 +231,7 @@ def export_state(settings: Settings, target: Path) -> Exported:
 class _Move:
     ident: str
     library: tuple[Path, ...]  # what the old machine knows it by, the best name first
+    shared_list: tuple[Path, ...]  # likewise; empty: the old machine works alone
     subtitle_dirs: tuple[Path, ...]
     settings: dict[str, object]
     members: dict[str, bytes]
@@ -274,6 +285,7 @@ def _read(source: Path) -> _Move:
         return _Move(
             ident=str(info["id"]),
             library=tuple(Path(name) for name in info["library"]),
+            shared_list=tuple(Path(name) for name in info.get("shared_list", ())),
             subtitle_dirs=tuple(Path(name) for name in info["subtitle_dirs"]),
             settings=dict(info["settings"]),
             members=members,
@@ -297,6 +309,19 @@ def _reachable_library(move: _Move, library: Path | None) -> Path:
     )
 
 
+def _reachable_list(move: _Move) -> Path | None:
+    if not move.shared_list:
+        return None
+    for name in move.shared_list:
+        if not shared.problem(name):
+            return name
+    tried = " and ".join(str(name) for name in move.shared_list)
+    raise MoveError(
+        f"the shared list cannot be reached from here (tried {tried}), so this machine would not "
+        "know which films the other one has; open the folder once in Explorer and save the login"
+    )
+
+
 def _is_there(rec: FileRecord) -> bool:
     """Whether the file of *rec* is in the library as it was surveyed."""
     try:
@@ -316,6 +341,9 @@ def _new_config(move: _Move, library: Path, data_dir: Path) -> str:
     if move.subtitle_dirs:
         old = move.library[0]
         values["local_subtitle_dirs"] = [_rebased(d, old, library) for d in move.subtitle_dirs]
+    shared_list = _reachable_list(move)
+    if shared_list is not None:
+        values[shared.SETTING] = shared_list
     return "# Written by `video-cleaner import`.\n" + config_text(values)
 
 

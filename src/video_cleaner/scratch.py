@@ -158,6 +158,14 @@ def _read_record(dest: Path) -> dict[str, object] | None:
     return record if isinstance(record, dict) and record.get("size") == size else None
 
 
+def copy_path(root: Path, src: Path) -> Path:
+    """Where the copy of the original *src* goes in the tool scratch folder *root*."""
+    digest = hashlib.sha1(
+        str(src).encode("utf-8", errors="surrogatepass"), usedforsecurity=False
+    ).hexdigest()[:8]
+    return root / f"{digest}-{src.name}"
+
+
 def is_kept_copy(dest: Path) -> bool:
     """Whether a copy is at *dest* that can be used again, once its content has been checked."""
     return _read_record(dest) is not None
@@ -491,10 +499,7 @@ class Prefetcher:
         self._job: _Job | None = None
 
     def dest_for(self, src: Path) -> Path:
-        digest = hashlib.sha1(
-            str(src).encode("utf-8", errors="surrogatepass"), usedforsecurity=False
-        ).hexdigest()[:8]
-        return self._scratch.root / f"{digest}-{src.name}"
+        return copy_path(self._scratch.root, src)
 
     def start(self, src: Path) -> None:
         with self._lock:

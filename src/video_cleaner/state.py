@@ -17,6 +17,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -184,6 +185,7 @@ _PLAN_HASH_KEY = "plan_ack_hash"
 _PLAN_ACCEPTED_KEY = "plan_ack_content"
 _LAST_RUN_KEY = "last_run"
 _IMPORTED_KEY = "imported_from"
+_MACHINE_KEY = "machine_id"
 _QUOTA_REMAINING_KEY = "subtitle_quota_remaining"
 _QUOTA_RESET_KEY = "subtitle_quota_reset_at"
 _CALIBRATION_KEY = "calibration"
@@ -975,9 +977,20 @@ class State:
             self._event(conn, f"library {old_root} -> {new_root}")
 
     def record_import(self, ident: str) -> None:
-        """Note which export this database came from."""
+        """Note which export this database came from: it belongs to another machine now."""
         with self._tx(write=True) as conn:
             self._set_meta(conn, _IMPORTED_KEY, ident)
+            conn.execute("DELETE FROM meta WHERE key = ?", (_MACHINE_KEY,))
+
+    def machine_id(self) -> str:
+        """What tells the machine of this database from all others (made on first use)."""
+        with self._tx(write=True) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+                (_MACHINE_KEY, uuid.uuid4().hex),
+            )
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", (_MACHINE_KEY,)).fetchone()
+        return str(row[0])
 
     def imported_from(self) -> str | None:
         """The export this database came from, or None if it was made on this machine."""
