@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -303,6 +304,28 @@ def default_config_path(env: Mapping[str, str] | None = None) -> Path | None:
     environ: Mapping[str, str] = os.environ if env is None else env
     local_appdata = environ.get("LOCALAPPDATA")
     return Path(local_appdata) / APP_DIR_NAME / "config.toml" if local_appdata else None
+
+
+def _toml_value(value: object) -> str:
+    if isinstance(value, Path):
+        value = str(value)
+    if isinstance(value, str):
+        # A literal string where possible: it leaves the backslashes of a Windows path alone.
+        # Otherwise the escapes of JSON, which TOML's basic strings share.
+        plain = "'" not in value and value.isprintable()
+        return f"'{value}'" if plain else json.dumps(value, ensure_ascii=False)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int | float):
+        return repr(value)
+    if isinstance(value, list | tuple):
+        return f"[{', '.join(_toml_value(item) for item in value)}]"
+    raise ConfigError(f"cannot write {value!r} to a config file")
+
+
+def config_text(values: Mapping[str, object]) -> str:
+    """The text of a config file that sets *values* (setting names to values)."""
+    return "".join(f"{name} = {_toml_value(value)}\n" for name, value in values.items())
 
 
 def _read_toml(path: Path) -> dict[str, Any]:

@@ -24,6 +24,7 @@ from pathlib import Path
 from video_cleaner import credentials as creds
 from video_cleaner.config import Settings, default_config_path
 from video_cleaner.paths import library_overlaps
+from video_cleaner.scratch import LEFT_FREE_BYTES
 from video_cleaner.subtitles import align, speech
 from video_cleaner.tools import ToolNotFound, locate_tool, run_captured
 
@@ -240,7 +241,12 @@ class _Doctor:
         where = _existing_ancestor(self.settings.scratch_dir)
         free = self.disk_usage(where)[2]
         detail = f"{_gb(free)} free on {where.anchor or where}, cap {_gb(cap)}"
-        yield Check("scratch space", free >= cap, detail)
+        if free <= LEFT_FREE_BYTES:
+            yield Check("scratch space", False, f"{detail}; {_gb(LEFT_FREE_BYTES)} is left free")
+        elif free < cap:
+            yield Check("scratch space", False, f"{detail}; a run uses what there is", False)
+        else:
+            yield Check("scratch space", True, detail)
 
     def library_root(self) -> Iterator[Check]:
         root = self.settings.library_root

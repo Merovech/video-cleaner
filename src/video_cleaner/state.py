@@ -13,9 +13,11 @@ import contextlib
 import json
 import logging
 import math
+import os
 import sqlite3
+import tempfile
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -181,6 +183,7 @@ CREATE TABLE IF NOT EXISTS events (
 _PLAN_HASH_KEY = "plan_ack_hash"
 _PLAN_ACCEPTED_KEY = "plan_ack_content"
 _LAST_RUN_KEY = "last_run"
+_IMPORTED_KEY = "imported_from"
 _QUOTA_REMAINING_KEY = "subtitle_quota_remaining"
 _QUOTA_RESET_KEY = "subtitle_quota_reset_at"
 _CALIBRATION_KEY = "calibration"
@@ -931,6 +934,54 @@ class State:
     def last_run(self) -> str | None:
         """When and how the last run ended (an ISO timestamp, then words), or None if never."""
         return self._meta(_LAST_RUN_KEY)
+
+    # -- another machine --------------------------------------------------------------------
+
+    def snapshot(self) -> bytes:
+        """The whole database as the content of one file (no journal beside it)."""
+        with tempfile.TemporaryDirectory(prefix="video-cleaner-") as folder, self._tx() as conn:
+            copy = Path(folder) / "state.db"
+            conn.execute("VACUUM INTO ?", (str(copy),))
+            return copy.read_bytes()
+
+    def relocate(self, old_root: Path, new_root: Path, moved: Mapping[str, Path]) -> None:
+        """Spell every path below *old_root* below *new_root* instead, and every path of a cached
+        subtitle that is in *moved* (by its stored form) as it says there. Event lines are
+        history and stay."""
+        old, new = (_key(root).rstrip("/") + "/" for root in (old_root, new_root))
+
+        def rebased(path: str) -> str:
+            under = os.path.normcase(path[: len(old)]) == os.path.normcase(old)
+            return new + path[len(old) :] if under else path
+
+        with self._tx(write=True) as conn:
+            for row_id, path, parts in conn.execute("SELECT id, path, parts FROM files").fetchall():
+                there = json.dumps([rebased(part) for part in json.loads(parts)])
+                conn.execute(
+                    "UPDATE files SET path = ?, parts = ? WHERE id = ?",
+                    (rebased(path), there, row_id),
+                )
+            rows = conn.execute("SELECT id, path, cache_path FROM subtitles").fetchall()
+            for row_id, path, cached in rows:
+                place = _key(moved[cached]) if cached in moved else cached
+                conn.execute(
+                    "UPDATE subtitles SET path = ?, cache_path = ? WHERE id = ?",
+                    (rebased(path), place, row_id),
+                )
+            for (path,) in conn.execute("SELECT DISTINCT path FROM cue_densities").fetchall():
+                conn.execute(
+                    "UPDATE cue_densities SET path = ? WHERE path = ?", (rebased(path), path)
+                )
+            self._event(conn, f"library {old_root} -> {new_root}")
+
+    def record_import(self, ident: str) -> None:
+        """Note which export this database came from."""
+        with self._tx(write=True) as conn:
+            self._set_meta(conn, _IMPORTED_KEY, ident)
+
+    def imported_from(self) -> str | None:
+        """The export this database came from, or None if it was made on this machine."""
+        return self._meta(_IMPORTED_KEY)
 
     def _meta(self, key: str) -> str | None:
         with self._tx() as conn:

@@ -16,12 +16,13 @@ From the repository root on Windows:
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
-The script is safe to rerun. It creates a Python 3.12 virtual environment with `uv`, installs the
-locked dependencies (`uv sync --frozen`), installs ffmpeg (`Gyan.FFmpeg`) and MKVToolNix
-(`MoritzBunkus.MKVToolNix`) through winget only, copies `config.example.toml` to
-`%LOCALAPPDATA%\video-cleaner\config.toml` if it is not there yet, restricts that file to your user
-with `icacls`, and finally runs `video-cleaner doctor`. Pass `-SkipTools` to skip the winget
-installs.
+The script is safe to rerun. It asks for a file from another machine (press Enter if there is none;
+see [Moving to another machine](#moving-to-another-machine)), installs `uv` if it is missing,
+creates a Python 3.12 virtual environment, installs the locked dependencies (`uv sync --frozen`),
+installs ffmpeg (`Gyan.FFmpeg`) and MKVToolNix (`MoritzBunkus.MKVToolNix`), copies
+`config.example.toml` to `%LOCALAPPDATA%\video-cleaner\config.toml` if it is not there yet,
+restricts that file to your user with `icacls`, and finally runs `video-cleaner doctor`. Programs are
+installed through winget only; `-SkipTools` skips that.
 
 The locked dependencies include `ffsubsync` (subtitle alignment), `faster-whisper` (for the
 Silero speech detector that comes inside it, used to time subtitles) and `keyring` (credential
@@ -36,6 +37,47 @@ Edit `%LOCALAPPDATA%\video-cleaner\config.toml` before the first run (at least `
 `scratch_dir` and `completed_dir`), then rerun `uv run video-cleaner doctor`. To use OpenSubtitles
 run `uv run video-cleaner auth` once (see [`auth`](#commands)); sidecar files and your own
 subtitle folders work without it.
+
+## Moving to another machine
+
+The plan, the approved calibration, the subtitles that were found and the list of finished films can
+be taken to another machine, so that it carries on instead of starting from nothing. The library
+must be on the network, where both machines reach it.
+
+On the old machine, while nothing runs:
+
+```
+uv run video-cleaner export //nas/share/video-cleaner-move.zip
+```
+
+On the new one, clone the repository, then, from its root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+uv run video-cleaner start
+```
+
+`setup.ps1` asks for the file and for a folder for the films in progress and the finished ones. To
+answer in advance: `-MoveFile FILE -DataDir FOLDER`.
+
+- **The library.** The path it had on the old machine is tried first (`W:\movies`), then the share
+  behind it, if that was a mapped drive. If the NAS asks for a login, open it once in Explorer and
+  save the login. Under yet another path, give it with `-Library PATH`. An import is refused if none
+  of the films is there with the size and time the old machine saw.
+- **What arrives.** Everything `start` needs, so the plan stays accepted and the calibration
+  approved; settings that differ from the defaults come too. A film that was paused starts over: what
+  was encoded of it is in the scratch folder of the old machine.
+- **What does not.** Films, logs and credentials. Run `uv run video-cleaner auth` on the new machine
+  if it is to look up subtitles for new films.
+- **The file** holds the names of your films. It is of no use after the import.
+- **Nothing is replaced.** `export` never overwrites a file, and `import` is refused on a machine that
+  has work of its own. A `config.toml` that is there is kept as `config-before-import-….toml`.
+- **One at a time.** The machines do not know of each other: if both run, both encode the same films.
+- **Room.** A film needs up to three times its size while it is worked on, and finished films stay in
+  `completed` until you move them away. A run stops when a film would leave less than 10 GB free on
+  the disk; the film is not lost, the next run takes it again.
+- **A laptop** goes to sleep when its lid is closed, whatever runs. `setup.ps1` says how to change
+  that, but changes nothing itself. Keep it on mains power.
 
 ## Daily routine
 
@@ -125,6 +167,8 @@ activated virtual environment). `--help` works on every command.
 |---|---|
 | `doctor` | Checks the environment and prints one line per check: `[ OK ]`, `[WARN]` (informational check failed) or `[FAIL]` (required check failed). Also prunes old run logs. Exit code 0 when all required checks pass, 1 otherwise. |
 | `start [--until HH:MM] [--max-hours N] [--path X]` | Everything in one go: survey, subtitle lookups, accept the plan, encode; carries on where the last start stopped (see [Daily routine](#daily-routine)). `--path X` limits the lookups and encodes to that file or folder; the survey always covers the whole library. Refused while a `run`, `calibrate`, `subs resolve` or another `start` is running. |
+| `export FILE` | Writes the plan and all progress to one new file, for `import` on another machine (see [Moving to another machine](#moving-to-another-machine)). Refused while anything else runs. Takes `--config`. |
+| `import FILE --data-dir X [--library Y]` | Sets this machine up with such a file: writes the config, the state database and the subtitle cache. `setup.ps1` runs it for you. Refused, with nothing changed, if this machine has work of its own, if the library cannot be reached or is another one, or if the file is damaged. The same file a second time changes nothing. |
 | `survey [--root X]` | Scans the library (or only folder `X`) read-only and probes every file (codec, resolution, bitrate, HDR, Dolby Vision, subtitles) and stores its OpenSubtitles movie hash. It also classifies each file's own subtitle tracks and stores a subtitle record (see [Subtitles](#subtitles)); for a forced-only English text track it reads the track with ffmpeg to count its cues, once per version of the file (again after a week when the read had a problem). Writes `survey.csv` beside the state database, with the extra columns `english_subtitle` (`embedded`: a full English track is there; `reclassified`: an English track marked forced is dense enough to count as a full one; `none`: no usable English track; `unclear`: see the `unclear` status below; empty: the file gets no subtitle record, for example it cannot be probed or has no video stream) and `subtitle_status` (the stored status, empty when there is no record). Refused while a `subs resolve` is running. |
 | `plan [--ack] [--retry PATH]` | Dry run: decides per file what will happen (re-encode, remux, leave alone, skip and flag) and projects the savings. Writes `plan.csv` (with a `subtitle` column: each file's subtitle status) and `plan.hash` beside the state database. The hash covers the subtitle status, so it changes when a subtitle is found or a lookup ends. `--ack` acknowledges the plan last written (its hash must still match the current state). `--retry PATH` puts a file a run left alone or flagged back in the queue, and makes a paused one start over. |
 | `calibrate --samples N` | Encodes N sample files at CRF 17/20/23/26, scores them with VMAF and writes `calibration.txt` beside the state database and side-by-side clips to `completed_dir\calibration`. |
@@ -186,7 +230,8 @@ resolve` and `subs retry` have their own meanings for 1 and 2; they are listed i
 (`python -P -m video_cleaner.subtitles.vad_worker --check`, started with the detector's
 environment, from a folder of its own, within 60 s; required, and a failure other than a timeout
 says to run `uv sync`); an NVIDIA GPU visible
-(informational); free space on the scratch drive at least `scratch_cap_bytes`; `library_root`
+(informational); free space on the scratch drive (a failure at 10 GB or less, which a run leaves
+free; less than `scratch_cap_bytes` is a warning); `library_root`
 readable; the state database, log folder, subtitle cache, `completed_dir` and `scratch_dir` neither
 inside the library nor containing it ("library overlap"); `completed_dir` and `scratch_dir` writable
 (a missing one is reported as "does not exist (will be created)"; `doctor` creates nothing), and the
@@ -686,7 +731,7 @@ config file that still has it is refused as an unknown key.
 | `completed_dir` | required | Local folder for finished files and `manifest.csv`. |
 | `state_db` | `%LOCALAPPDATA%\video-cleaner\state.db` | State database. |
 | `log_dir` | `%LOCALAPPDATA%\video-cleaner\logs` | Per-run log files. |
-| `scratch_cap_bytes` | `2000000000000` (2 TB) | Maximum scratch use; `doctor` requires this much free space. |
+| `scratch_cap_bytes` | `2000000000000` (2 TB) | Maximum scratch use. A run also leaves at least 10 GB free on the disk, whatever this says. |
 | `min_file_size` | `0` | Files smaller than this many bytes are not re-encoded (they can still be remuxed: as part of a multi-part group, or to add a found subtitle). |
 | `bitrate_floor_kbps` | `2500` | Files whose overall container bitrate (video plus audio) is below this are not re-encoded. A placeholder you set in the config; calibration does not change it. |
 | `vmaf_target` | `95.0` | VMAF the per-file CRF search aims for. Overridden by the approved calibration. |

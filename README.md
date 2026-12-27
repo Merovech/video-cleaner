@@ -27,7 +27,8 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 
 Creates the Python 3.12 environment with `uv`, installs ffmpeg and MKVToolNix through winget,
 creates a private `%LOCALAPPDATA%\video-cleaner\config.toml` from `config.example.toml` and runs
-`video-cleaner doctor`. Safe to rerun.
+`video-cleaner doctor`. Safe to rerun. It can also carry on with the work of another machine: see
+[Moving to another machine](docs/usage.md#moving-to-another-machine).
 
 ## Principles
 

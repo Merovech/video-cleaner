@@ -18,6 +18,7 @@ from video_cleaner.cli import app
 from video_cleaner.config import Settings, default_config_path, load_settings
 from video_cleaner.doctor import Check, run_doctor
 from video_cleaner.logarchive import ARCHIVE_DIR_NAME
+from video_cleaner.scratch import LEFT_FREE_BYTES
 from video_cleaner.subtitles import align
 
 ENCODERS_OK = """Encoders:
@@ -221,12 +222,18 @@ def test_doctor_survives_a_runner_that_raises(tmp_path: Path) -> None:
     assert checks["config permissions"].ok is True  # no config file given
 
 
-def test_doctor_flags_insufficient_scratch_space(tmp_path: Path) -> None:
+def test_doctor_mentions_a_disk_smaller_than_the_cap(tmp_path: Path) -> None:
     settings = _settings(tmp_path, scratch_cap_bytes=2 * 10**12)
     checks = _run(tmp_path, settings=settings, disk_usage=_usage(500 * 10**9))
     space = checks["scratch space"]
-    assert space.ok is False and space.required
+    assert space.ok is False and not space.required  # a run uses what is there
     assert "500" in space.detail
+
+
+def test_doctor_flags_a_disk_with_no_room_for_a_film(tmp_path: Path) -> None:
+    checks = _run(tmp_path, disk_usage=_usage(LEFT_FREE_BYTES))
+    space = checks["scratch space"]
+    assert space.ok is False and space.required
 
 
 def test_doctor_scratch_space_uses_existing_ancestor(tmp_path: Path) -> None:

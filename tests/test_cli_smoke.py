@@ -17,6 +17,8 @@ COMMANDS = (
     "status",
     "report",
     "auth",
+    "export",
+    "import",
 )
 # Command groups (a sub-app with commands of its own).
 GROUPS = ("subs",)
@@ -43,10 +45,12 @@ def test_no_subs_command_is_a_stub(sub: str, tmp_path: Path) -> None:
     assert "config" in result.output
 
 
-@pytest.mark.parametrize("cmd", COMMANDS)
+# `import` writes the config, so it takes none (see test_moving.py).
+@pytest.mark.parametrize("cmd", [cmd for cmd in COMMANDS if cmd != "import"])
 def test_no_command_is_a_stub(cmd: str, tmp_path: Path) -> None:
     # A missing explicit config stops every command at the config check, before any real work.
-    result = CliRunner().invoke(app, [cmd, "--config", str(tmp_path / "missing.toml")])
+    args = [str(tmp_path / "move.zip")] if cmd == "export" else []
+    result = CliRunner().invoke(app, [cmd, *args, "--config", str(tmp_path / "missing.toml")])
     assert "not implemented" not in result.output
     assert result.exit_code == 2
     assert "config" in result.output
