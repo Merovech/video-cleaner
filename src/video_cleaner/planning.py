@@ -18,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass
 from pathlib import Path
@@ -284,13 +284,18 @@ def queue_order(records: Iterable[FileRecord]) -> list[FileRecord]:
     return sorted(records, key=lambda r: (_FIRST.get(r.status, 2), -r.est_saving_bytes))
 
 
-def _split_queue(state: State) -> tuple[list[FileRecord], int]:
+def _split_queue(
+    state: State, elsewhere: Collection[tuple[str, int, float]] = ()
+) -> tuple[list[FileRecord], int]:
     """The files a run started now would work on, in order, and how many more it would leave out
     because their subtitle is still to be looked up. A file in progress counts as a retry: that
-    is what a run makes of one an interrupted run left behind."""
+    is what a run makes of one an interrupted run left behind. Those that another machine has
+    (*elsewhere*, their `record_key`) are in neither."""
     wanted = {record_key(sub) for sub in state.wanted_subtitles()}
     queued = [
-        rec for rec in state.records(*WAITING, *IN_PROGRESS) if rec.decision in WORK_DECISIONS
+        rec
+        for rec in state.records(*WAITING, *IN_PROGRESS)
+        if rec.decision in WORK_DECISIONS and record_key(rec) not in elsewhere
     ]
     ready = [rec for rec in queued if record_key(rec) not in wanted]
     return queue_order(ready), len(queued) - len(ready)
@@ -302,9 +307,10 @@ def work_queue(state: State) -> list[FileRecord]:
     return _split_queue(state)[0]
 
 
-def queue_line(state: State) -> str:
-    """One line on what is left to do and what a run started now would take first."""
-    queue, waiting = _split_queue(state)
+def queue_line(state: State, elsewhere: Collection[tuple[str, int, float]] = ()) -> str:
+    """One line on what is left to do and what a run started now would take first. *elsewhere*:
+    the keys of the files another machine has (`shared.taken_elsewhere`)."""
+    queue, waiting = _split_queue(state, elsewhere)
     line = "Queue: empty"
     if queue:
         name = printable(queue[0].path.name)
@@ -324,7 +330,11 @@ def queue_line(state: State) -> str:
             line = f"Paused: {name} ({note}); it is carried on with first. {line}"
         else:
             line += f"; next: {name}"
-    return f"{line}; {counted(waiting, 'file')} waiting on subtitles" if waiting else line
+    if waiting:
+        line += f"; {counted(waiting, 'file')} waiting on subtitles"
+    if elsewhere:
+        line += f"; {counted(len(elsewhere), 'file')} left to other machines"
+    return line
 
 
 # --- accepting a plan ----------------------------------------------------------------------

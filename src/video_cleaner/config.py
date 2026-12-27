@@ -61,6 +61,8 @@ class Settings:
     # `load_settings` derives the real default (under LOCALAPPDATA); this relative value only
     # serves code that builds `Settings` directly and passes no cache folder.
     subtitle_cache_dir: Path = Path("subtitles")
+    # Where machines that work on one library note who has taken which film (`shared`).
+    shared_list_dir: Path | None = None
     scratch_cap_bytes: int = 2 * 10**12
     min_file_size: int = 0
     bitrate_floor_kbps: int = 2500  # placeholder the user sets; calibration does not change it
@@ -172,6 +174,7 @@ _CONVERTERS: dict[str, Callable[[str, object], Any]] = {
     "float": _to_float,
     "str": _to_str,
     "Path": _to_path,
+    "Path | None": _to_path,
     "tuple[Path, ...]": _to_path_tuple,
 }
 _LIST_TYPE = "tuple[Path, ...]"
@@ -326,6 +329,25 @@ def _toml_value(value: object) -> str:
 def config_text(values: Mapping[str, object]) -> str:
     """The text of a config file that sets *values* (setting names to values)."""
     return "".join(f"{name} = {_toml_value(value)}\n" for name, value in values.items())
+
+
+def add_setting(path: Path, name: str, value: object) -> None:
+    """Add *name*, which must not be set there yet, at the end of the config file at *path*. What
+    is in the file stays as it is, its permissions included."""
+    old = _read_toml(path) if path.exists() else {}
+    if name in old:
+        raise ConfigError(f"{name} is set in {path} already")
+    text = path.read_bytes().decode("utf-8-sig") if path.exists() else ""
+    end = "\r\n" if "\r\n" in text else "\n"
+    line = config_text({name: value}).rstrip("\n") + end
+    added = line if not text or text.endswith("\n") else end + line
+    if tomllib.loads(text + added) != {**old, **tomllib.loads(line)}:
+        raise ConfigError(f"cannot add {name} to {path}; add this line yourself: {line.strip()}")
+    try:
+        with open(path, "ab") as fh:
+            fh.write(added.encode("utf-8"))
+    except OSError as exc:
+        raise ConfigError(f"cannot write to {path}: {exc}") from exc
 
 
 def _read_toml(path: Path) -> dict[str, Any]:

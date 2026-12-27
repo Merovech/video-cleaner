@@ -47,8 +47,13 @@ must be on the network, where both machines reach it.
 On the old machine, while nothing runs:
 
 ```
+uv run video-cleaner share //nas/share/video-cleaner-list
 uv run video-cleaner export //nas/share/video-cleaner-move.zip
 ```
+
+The first line is for two machines that are both to go on working (see
+[Several machines on one library](#several-machines-on-one-library)); leave it out if the old one
+stops for good.
 
 On the new one, clone the repository, then, from its root:
 
@@ -72,12 +77,40 @@ answer in advance: `-MoveFile FILE -DataDir FOLDER`.
 - **The file** holds the names of your films. It is of no use after the import.
 - **Nothing is replaced.** `export` never overwrites a file, and `import` is refused on a machine that
   has work of its own. A `config.toml` that is there is kept as `config-before-import-….toml`.
-- **One at a time.** The machines do not know of each other: if both run, both encode the same films.
+- **Without `share`** the machines do not know of each other: if both run, both encode the same films.
 - **Room.** A film needs up to three times its size while it is worked on, and finished films stay in
   `completed` until you move them away. A run stops when a film would leave less than 10 GB free on
   the disk; the film is not lost, the next run takes it again.
 - **A laptop** goes to sleep when its lid is closed, whatever runs. `setup.ps1` says how to change
   that, but changes nothing itself. Keep it on mains power.
+
+## Several machines on one library
+
+```
+uv run video-cleaner share //nas/share/video-cleaner-list
+```
+
+Run this once on each machine, first on the one that has done the work so far; a machine that is set
+up with `import` gets it from the `export`. The folder is on the network, outside the library, and is
+made if needed. From then on the machines divide the films among themselves:
+
+- **A film belongs to the machine that takes it first, for good.** It is taken before anything of it
+  is copied, so its copy is only ever on one disk. A machine that is stopped, switched off or fails
+  at a film keeps it, and carries on with it when it runs again. The others take films that nobody
+  has.
+- **What was begun before `share`** (paused, to be tried again, copied ahead) and what is finished
+  belongs to the machine that did it. If another machine had taken such a film already, it is left
+  to that one, and its copy is removed from scratch here.
+- **`status`** lists the machines, with how many films each has taken and finished. Which films are
+  finished is known to all, but the finished files stay on the machine that made them, and so do its
+  `report` and manifest.
+- **A machine that is gone for good** still has the films it had not finished. `release NAME`, on
+  another machine, gives them back. Do not use it for a machine that is only switched off: two would
+  work on the same film.
+- **Without the folder nothing starts.** If it cannot be reached, a run finishes the film it is
+  working on and stops, as nobody can tell which film is free.
+- Films are told apart by file name and size, so the library may have another path on each machine.
+- To work alone again, remove `shared_list_dir` from `config.toml`.
 
 ## Daily routine
 
@@ -169,12 +202,14 @@ activated virtual environment). `--help` works on every command.
 | `start [--until HH:MM] [--max-hours N] [--path X]` | Everything in one go: survey, subtitle lookups, accept the plan, encode; carries on where the last start stopped (see [Daily routine](#daily-routine)). `--path X` limits the lookups and encodes to that file or folder; the survey always covers the whole library. Refused while a `run`, `calibrate`, `subs resolve` or another `start` is running. |
 | `export FILE` | Writes the plan and all progress to one new file, for `import` on another machine (see [Moving to another machine](#moving-to-another-machine)). Refused while anything else runs. Takes `--config`. |
 | `import FILE --data-dir X [--library Y]` | Sets this machine up with such a file: writes the config, the state database and the subtitle cache. `setup.ps1` runs it for you. Refused, with nothing changed, if this machine has work of its own, if the library cannot be reached or is another one, or if the file is damaged. The same file a second time changes nothing. |
+| `share FOLDER` | Lets several machines work on one library: from now on each film belongs to the machine that takes it (see [Several machines on one library](#several-machines-on-one-library)). Adds `shared_list_dir` to the config. Refused while a run is active. Takes `--config`. |
+| `release MACHINE` | Gives back the films that another machine took and has not finished, for one that is gone for good. Takes `--config`. |
 | `survey [--root X]` | Scans the library (or only folder `X`) read-only and probes every file (codec, resolution, bitrate, HDR, Dolby Vision, subtitles) and stores its OpenSubtitles movie hash. It also classifies each file's own subtitle tracks and stores a subtitle record (see [Subtitles](#subtitles)); for a forced-only English text track it reads the track with ffmpeg to count its cues, once per version of the file (again after a week when the read had a problem). Writes `survey.csv` beside the state database, with the extra columns `english_subtitle` (`embedded`: a full English track is there; `reclassified`: an English track marked forced is dense enough to count as a full one; `none`: no usable English track; `unclear`: see the `unclear` status below; empty: the file gets no subtitle record, for example it cannot be probed or has no video stream) and `subtitle_status` (the stored status, empty when there is no record). Refused while a `subs resolve` is running. |
 | `plan [--ack] [--retry PATH]` | Dry run: decides per file what will happen (re-encode, remux, leave alone, skip and flag) and projects the savings. Writes `plan.csv` (with a `subtitle` column: each file's subtitle status) and `plan.hash` beside the state database. The hash covers the subtitle status, so it changes when a subtitle is found or a lookup ends. `--ack` acknowledges the plan last written (its hash must still match the current state). `--retry PATH` puts a file a run left alone or flagged back in the queue, and makes a paused one start over. |
 | `calibrate --samples N` | Encodes N sample files at CRF 17/20/23/26, scores them with VMAF and writes `calibration.txt` beside the state database and side-by-side clips to `completed_dir\calibration`. |
 | `calibrate --approve --vmaf-target X --crf-max Y` | Approves a VMAF target (`guard_mean_floor` to 100) and a CRF ceiling (`crf_min` to 51). A run uses these instead of the config's `vmaf_target` and `crf_max`. Refused until a `calibrate --samples` sweep has finished. |
 | `run [--until HH:MM] [--max-hours N] [--path X] [--include-unresolved]` | Executes the acknowledged plan, one encode at a time, biggest expected saving first. Stops within seconds at `--until` or after `--max-hours`, in the middle of a film too; the next `run` carries on from there (see [Stopping and carrying on](#stopping-and-carrying-on)). Only one `run` or `calibrate` runs at a time. A queued file whose subtitle is still `wanted` is skipped (the summary says how many); `--include-unresolved` runs those files too, without a subtitle, and a file delivered that way is never looked up afterwards (see [Statuses](#statuses)). A file whose subtitle was found after the run started is also left for the next run (the summary says so; `plan` and `plan --ack` first). |
-| `status` | Shows how the last run ended, which film is paused and how far it is, how many files are left and which is next (or which one is in progress), the number of files per status, how many files wait on subtitles, whether the plan is acknowledged (and still matches) and the calibration approved, and the last 10 events. |
+| `status` | Shows how the last run ended, what each machine has taken if several share the list, which film is paused and how far it is, how many files are left and which is next (or which one is in progress), the number of files per status, how many files wait on subtitles, whether the plan is acknowledged (and still matches) and the calibration approved, and the last 10 events. |
 | `auth [--status] [--clear]` | Stores the OpenSubtitles API key, username and password. It prompts for the three values with hidden input (no value is accepted as an option or an argument), keeps them in the Windows Credential Manager through `keyring` (or, when the system has no usable keyring, or only a `keyrings.alt` backend, one named as plain text, or a chain containing one, in `%LOCALAPPDATA%\video-cleaner\credentials.json`, which only your user can open) and forgets the cached login token. `--status` prints one `[ OK ]` / `[WARN]` line per name saying whether it is set, never a value. `--clear` deletes all four stored names. A store that cannot be read or written gives a `[FAIL]` line naming the kind of error (never a value) and exit code 2. `VC_OPENSUBTITLES_API_KEY`, `VC_OPENSUBTITLES_USERNAME` and `VC_OPENSUBTITLES_PASSWORD` override what is stored. `--status` and `--clear` together are refused. Takes `--config`. Without stored credentials `subs resolve` still uses sidecar files and your local folders and leaves the other files `wanted`. |
 | `subs resolve [--limit N] [--until HH:MM] [--path X]` | Looks up a subtitle for every file whose subtitle is `wanted` (sidecar, local folders, then OpenSubtitles; see [Where subtitles come from](#where-subtitles-come-from)), biggest expected saving first, under its own lock (only one at a time). `--limit N` attempts at most N files this time; `--until HH:MM` starts no new file after that time of day (it rolls to tomorrow when the time has passed); `--path X` only looks at that file or folder (a part of a multi-part film selects the film). At the start it checks that the cached file of every found subtitle (of files no run has delivered, is working on or has decided on, and within `--path`) is still there and unchanged, and sends a missing or changed one back to `wanted` (see [The cache](#the-cache)). A film with a candidate to check has its audio read first, unless its speech data is already saved (see [Where subtitles come from](#where-subtitles-come-from)). It prints one line per file, then `Subtitles: found N, unavailable N, deferred N (allowance), skipped N`, then `Finished` or `Stopped: <reason>`. Running out of the day's allowance, `--limit`, `--until` and Ctrl+C are normal stops; exit code 1 means a problem to fix (the cache folder is not writable, has too little room for reading a film's audio or overlaps a video, or OpenSubtitles failed for three files in a row); 2 a refusal, before anything is looked up (no state database, another `subs resolve` active, a bad option or setting, a cache folder that overlaps the library, a credential store that cannot be read, ffmpeg, ffprobe or mkvmerge not found, or ffsubsync or the speech detector not usable: ffsubsync is started with `--help` and the detector with `--check` (it loads its model) first, with or without credentials, so a broken install reads no audio and costs no download); 130 Ctrl+C. Takes `--config`, `-v`, `-q`, `--log-file` and `--progress` like `run`. |
 | `subs status` | Shows the number of subtitle records per status, the OpenSubtitles downloads left and when they renew (UTC), the files waiting on subtitles and how many wanted subtitles are not looked up because a run has delivered, is working on or has decided on the file. It reads the database only: it does not look at the cache folder. Takes `--config`. |
@@ -216,7 +251,7 @@ carry the tag and a time (`[INFO] 07:30:05 encode ...`) and include a "still wor
 every `heartbeat_s` seconds for tools that report no percentage; the live bar has a spinner
 instead and prints none. The run log file keeps its own, more detailed format.
 
-Exit codes: 0 success, which includes a stop at the stop time; 1 a run that stopped (scratch full, library unreachable, ...) or a
+Exit codes: 0 success, which includes a stop at the stop time; 1 a run that stopped (scratch full, library or shared list unreachable, ...) or a
 failed required `doctor` check; 2 a refusal (plan not acknowledged, calibration not approved,
 an output overlapping the library, another run active, no state database yet, a stored calibration
 that cannot be read), a configuration error or a calibration that failed (nothing to sample, an
@@ -233,7 +268,8 @@ says to run `uv sync`); an NVIDIA GPU visible
 (informational); free space on the scratch drive (a failure at 10 GB or less, which a run leaves
 free; less than `scratch_cap_bytes` is a warning); `library_root`
 readable; the state database, log folder, subtitle cache, `completed_dir` and `scratch_dir` neither
-inside the library nor containing it ("library overlap"); `completed_dir` and `scratch_dir` writable
+inside the library nor containing it ("library overlap"); the shared list reachable, if this
+machine uses one; `completed_dir` and `scratch_dir` writable
 (a missing one is reported as "does not exist (will be created)"; `doctor` creates nothing), and the
 same for `subtitle_cache_dir`, which is informational because only `subs resolve` needs it; the
 config file not readable by other users (informational; it looks for the well-known English
@@ -744,6 +780,7 @@ config file that still has it is refused as an unknown key.
 | `plain_progress_s` | `30.0` | Progress line interval when output is not a terminal. |
 | `log_file_level` | `DEBUG` | Level of the run log file (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 | `subtitle_cache_dir` | `%LOCALAPPDATA%\video-cleaner\subtitles` | Local folder for the subtitles found for your files (see [The cache](#the-cache)). Refused (like every other output) when it is inside `library_root` or contains it. |
+| `shared_list_dir` | none | Folder on the network where the machines that work on one library note who has taken which film; set by `share` (see [Several machines on one library](#several-machines-on-one-library)). |
 | `local_subtitle_dirs` | `[]` | Folders searched for subtitles you already have (see [Where subtitles come from](#where-subtitles-come-from)): a TOML array of absolute paths (`['D:\subs', 'E:\more']`), or in `VC_LOCAL_SUBTITLE_DIRS` several paths separated by `;` on Windows. |
 | `forced_full_cues_per_hour` | `150.0` | Cues per hour of video at or above which an English text track marked forced counts as a full subtitle rather than forced-only (more than 0). Tune it if your library has forced tracks with long foreign-language stretches. |
 | `align_max_offset_s` | `120.0` | Largest shift in seconds the alignment may apply to a subtitle; an alignment that lands on this limit (within 0.05 s) is rejected as a cut-off search. |

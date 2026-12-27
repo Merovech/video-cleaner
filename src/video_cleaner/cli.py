@@ -4,7 +4,7 @@ import logging
 import os
 import sqlite3
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,7 +12,7 @@ from typing import Annotated, NoReturn
 
 import typer
 
-from video_cleaner import attended, logarchive, moving, planning, power
+from video_cleaner import attended, logarchive, moving, planning, power, shared
 from video_cleaner import calibrate as _calibrate
 from video_cleaner import credentials as _credentials
 from video_cleaner import doctor as doctor_mod
@@ -23,7 +23,7 @@ from video_cleaner.config import ConfigError, Settings, default_config_path, loa
 from video_cleaner.consolefmt import Level, counted, encodable, gib, print_tagged
 from video_cleaner.decide import Action
 from video_cleaner.instancelock import AlreadyRunning, instance_lock, subs_lock_path_for
-from video_cleaner.logging_setup import register_secrets, setup_logging
+from video_cleaner.logging_setup import printable, register_secrets, setup_logging
 from video_cleaner.manifest import ManifestError, read_manifest
 from video_cleaner.paths import OutputInLibrary, outputs_outside_library
 from video_cleaner.progress import (
@@ -158,6 +158,12 @@ def export_(
             f"your subtitle folder {folder} is not in the library, so the other machine will not "
             "look there; add it to local_subtitle_dirs there if it can reach it",
         )
+    if not done.shared:
+        print_tagged(
+            Level.WARN,
+            "the machines will not know of each other, and both encode the same films if both run; "
+            "to prevent that, use `share` on this machine first, then export again",
+        )
     _say("On the other machine: setup.ps1 -MoveFile <this file>")
 
 
@@ -207,6 +213,79 @@ def import_(
         f"{'accepted' if done.plan_accepted else 'not accepted yet (`start` does that)'}",
     )
     _say("Next: uv run video-cleaner start")
+
+
+@app.command()
+def share(
+    folder: Annotated[
+        Path,
+        typer.Argument(help="A folder on the network, outside the library; made if needed."),
+    ],
+    config: ConfigOption = None,
+) -> None:
+    """Let several machines work on one library: each film belongs to the one that takes it."""
+    settings = _load(config)
+    config_path = config if config is not None else default_config_path(os.environ)
+    if config_path is None:
+        _fail("LOCALAPPDATA is not set, so there is no config file to add the folder to")
+    try:
+        done = shared.set_up(settings, folder, config_path)
+    except shared.SharedListError as exc:
+        _fail(str(exc))
+    print_tagged(
+        Level.OK,
+        f"This machine is {printable(done.name)} in the shared list {folder.absolute()}, where it "
+        f"has {counted(done.taken, 'film')}, {done.finished} finished",
+    )
+    for rec, entry in done.lost:
+        print_tagged(
+            Level.WARN,
+            f"{printable(rec.path.name)} was begun here, but {entry.owner} has taken it; it is "
+            "left to that machine",
+        )
+    _say("On each other machine: `share` with the same folder, or `export` here and `import` there")
+
+
+@app.command()
+def release(
+    machine: Annotated[
+        str, typer.Argument(help="Its name in `status`, for example of a machine that is gone.")
+    ],
+    config: ConfigOption = None,
+) -> None:
+    """Give back the films another machine took and has not finished, so that any can take them."""
+    settings = _load(config)
+    try:
+        with State.open(settings.state_db) as state:
+            others = shared.open_list(settings, state)
+            if others is None:
+                _fail("this machine works alone: there is no shared list (see `share`)")
+            freed = others.release(machine)
+    except (shared.SharedListError, StateError) as exc:
+        _fail(str(exc))
+    print_tagged(Level.OK, f"{counted(len(freed), 'film')} of {printable(machine)} free again")
+    for entry in freed:
+        _say(f"  {printable(entry.film)}")
+
+
+def _shared_list_lines(entries: Iterable[shared.Entry]) -> Iterator[str]:
+    """One line per machine in the shared list, this one first."""
+    known: dict[tuple[bool, str], list[bool]] = {}
+    unreadable = []
+    for entry in entries:
+        if entry.machine:
+            known.setdefault((not entry.mine, entry.owner), []).append(entry.finished)
+        else:
+            unreadable.append(entry.path)
+    for (other, name), finished in sorted(known.items()):
+        here = "" if other else " (this machine)"
+        yield f"  {name}{here}: {counted(len(finished), 'film')}, {sum(finished)} finished"
+    if unreadable:
+        yield (
+            f"  {len(unreadable)} {'entry' if len(unreadable) == 1 else 'entries'} cannot be read, "
+            "so nobody works on the film; if no run is starting right now, delete "
+            + ", ".join(str(path) for path in unreadable)
+        )
 
 
 def _fail(message: str) -> NoReturn:
@@ -540,6 +619,13 @@ def _print_run_summary(
             f"{counted(n, 'file')} changed after the run started (a subtitle was "
             f"found or the plan was updated): {changed_hint}",
         )
+    if summary.left_to_others:
+        n = summary.left_to_others
+        print_tagged(
+            Level.INFO,
+            f"{counted(n, 'file')} {'is' if n == 1 else 'are'} left to other machines "
+            "(`status` names them)",
+        )
     if summary.waiting_on_subtitles:
         n = summary.waiting_on_subtitles
         print_tagged(
@@ -718,6 +804,23 @@ def _local_time(line: str) -> str:
     return f"{datetime.fromisoformat(when).astimezone():%Y-%m-%d %H:%M}, {words}"
 
 
+def _look_at_shared_list(
+    settings: Settings, state: State
+) -> tuple[list[str], frozenset[tuple[str, int, float]]]:
+    """What `status` says about the shared list, and the keys of the films others have."""
+    try:
+        others = shared.open_list(settings, state)
+        if others is None:
+            return [], frozenset()
+        lines = [
+            f"Shared list: {settings.shared_list_dir}",
+            *_shared_list_lines(others.entries().values()),
+        ]
+        return lines, others.elsewhere(state)
+    except shared.SharedListError as exc:
+        return [f"Warning: {exc}"], frozenset()
+
+
 @app.command()
 def status(config: ConfigOption = None) -> None:
     """Show file counts, plan and calibration approval, and the latest events."""
@@ -734,11 +837,17 @@ def status(config: ConfigOption = None) -> None:
             calibration = state.calibration()
             events = state.events(LAST_EVENTS)
             last_run = state.last_run()
-            queue = planning.queue_line(state)
+            shared_lines: list[str] = []
+            elsewhere: frozenset[tuple[str, int, float]] = frozenset()
+            if settings.shared_list_dir is not None:
+                shared_lines, elsewhere = _look_at_shared_list(settings, state)
+            queue = planning.queue_line(state, elsewhere)
     except StateError as exc:
         _fail(str(exc))
     _say(f"Last run: {'none yet' if last_run is None else _local_time(last_run)}")
     _say(queue)
+    for line in shared_lines:
+        _say(line)
     _say(f"Files: {sum(counts.values())} (stale history left out)")
     for st, n in counts.items():
         _say(f"  {st.value:<12} {n}")

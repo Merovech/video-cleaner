@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
-from video_cleaner import calibrate, planning, runner, stopping, survey
+from video_cleaner import calibrate, planning, runner, shared, stopping, survey
 from video_cleaner.config import Settings
 from video_cleaner.consolefmt import Level, counted, gib
 from video_cleaner.instancelock import instance_lock, lock_path_for, subs_lock_path_for
@@ -114,7 +114,7 @@ def run_start(
                 _accept_plan(settings, state, reporter)
         except stopping.StopRequested:
             state.record_last_run(STOPPED_EARLY)
-            return StartResult(None, planning.queue_line(state))
+            return StartResult(None, _queue_line(settings, state))
         summary = runner.run_queue(
             settings,
             tools,
@@ -125,7 +125,14 @@ def run_start(
             current_log=current_log,
             lock_held=True,
         )
-        return StartResult(summary, planning.queue_line(state))
+        return StartResult(summary, _queue_line(settings, state))
+
+
+def _queue_line(settings: Settings, state: State) -> str:
+    try:
+        return planning.queue_line(state, shared.taken_elsewhere(settings, state))
+    except shared.SharedListError as exc:
+        return f"{planning.queue_line(state)}; {exc}"
 
 
 def _check_folders(settings: Settings) -> None:
@@ -137,6 +144,8 @@ def _check_folders(settings: Settings) -> None:
     except runner.RunRefused as exc:
         raise StartFailed(str(exc)) from exc
     problem = runner.delivery_problem(settings)
+    if not problem and settings.shared_list_dir is not None:
+        problem = shared.problem(settings.shared_list_dir)
     if problem:
         raise StartFailed(problem)
 

@@ -90,12 +90,14 @@ def is_link_like(entry: os.DirEntry[str] | Path) -> bool:
 
 
 def _outputs(settings: Settings, extra: Sequence[tuple[str, Path]]) -> list[tuple[str, Path]]:
+    shared = settings.shared_list_dir
     return [
         ("scratch folder", settings.scratch_dir),
         ("completed folder", settings.completed_dir),
         ("state database", settings.state_db),
         ("log folder", settings.log_dir),
         ("subtitle cache", settings.subtitle_cache_dir),
+        *(() if shared is None else (("shared list", shared),)),
         *extra,
     ]
 

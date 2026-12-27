@@ -107,6 +107,7 @@ from video_cleaner.scratch import (
     record_path,
     tool_scratch,
 )
+from video_cleaner.shared import SharedList, SharedListError, has_copy, open_list
 from video_cleaner.state import (
     IN_PROGRESS,
     WAITING,
@@ -372,6 +373,8 @@ class RunSummary:
     # Queued files this run left alone because they changed after it started (a subtitle was
     # found for them, or the plan was updated): the plan they were acknowledged under is gone.
     changed_since_start: int = 0
+    # Queued files that another machine has taken (see `shared`).
+    left_to_others: int = 0
 
     @property
     def outcome(self) -> str:
@@ -749,6 +752,8 @@ class _Runner:
         self.prefetched: Path | None = None
         self.attempted: set[tuple[str, int, float]] = set()
         self.claims: dict[str, list[Path]] = {}
+        self.shared: SharedList | None = None  # None: this machine works alone
+        self.elsewhere: set[tuple[str, int, float]] = set()  # what another machine has
         self.ctrl_c = _HeldCtrlC()
         self.counts = dict.fromkeys(
             (Status.COMPLETED, Status.LEFT_ALONE, Status.FLAGGED, Status.RETRY), 0
@@ -793,6 +798,7 @@ class _Runner:
         return (
             rec.decision in planning.WORK_DECISIONS
             and key not in self.attempted
+            and key not in self.elsewhere
             and key not in waiting
             and not self._changed(key, found)
             and self.in_scope(rec)
@@ -807,6 +813,7 @@ class _Runner:
             if (
                 rec.decision in planning.WORK_DECISIONS
                 and key not in self.attempted
+                and key not in self.elsewhere
                 and self.in_scope(rec)
                 and self._changed(key, found)
             ):
@@ -826,14 +833,72 @@ class _Runner:
             for rec in self.state.records(*WAITING)
             if rec.decision in planning.WORK_DECISIONS and self.in_scope(rec)
         )
-        return sum(1 for key in keys if key in waiting and key not in self.attempted)
+        return sum(
+            1
+            for key in keys
+            if key in waiting and key not in self.attempted and key not in self.elsewhere
+        )
+
+    def _count_elsewhere(self) -> int:
+        """Queued files (in scope) that another machine has."""
+        return sum(
+            record_key(rec) in self.elsewhere and self.in_scope(rec)
+            for rec in self.state.records(*WAITING)
+        )
 
     def _next(self) -> FileRecord | None:
+        """The file to work on next, or to copy ahead. It is this machine's from here on: no
+        other one copies it. Raises `SharedListError` when that cannot be found out."""
         waiting = self._waiting()
         found = self._found()
         records = self.state.records(*WAITING)
         queue = planning.queue_order(r for r in records if self._wanted(r, waiting, found))
-        return queue[0] if queue else None
+        return next((rec for rec in queue if self._take(rec)), None)
+
+    # -- other machines -------------------------------------------------------------------
+
+    def _take(self, rec: FileRecord) -> bool:
+        """Whether *rec* is this machine's, now or already."""
+        if self.shared is None:
+            return True
+        entry = self.shared.take(rec)
+        if not entry.mine:
+            self.elsewhere.add(record_key(rec))
+            _log.info("%s: left to %s", rec.path, entry.owner)
+        return entry.mine
+
+    def join_others(self) -> str:
+        """Find out what other machines have, and tell them what this one has. What is kept in
+        scratch of a film that another machine has goes. Returns a stop reason or ""."""
+        try:
+            self.shared = open_list(self.settings, self.state)
+            if self.shared is None:
+                return ""
+            adopted = self.shared.adopt(self.state, lambda rec: has_copy(self.scratch_root, rec))
+            self.elsewhere.update(self.shared.elsewhere(self.state))
+        except SharedListError as exc:
+            return str(exc)
+        for rec, entry in adopted.lost:
+            _log.warning(
+                "%s: begun here (%s), but it is left to %s, which has taken it",
+                rec.path,
+                rec.note or rec.status.value,
+                entry.owner,
+            )
+            for copy in filter(is_kept_copy, self._copies(rec)):
+                try:
+                    self.scratch.release(copy)
+                except OSError as exc:
+                    _log.warning("could not remove scratch file %s: %s", copy, exc)
+        return ""
+
+    def _tell_finished(self, rec: FileRecord) -> None:
+        if self.shared is None:
+            return
+        try:
+            self.shared.finish(rec)
+        except SharedListError as exc:
+            _log.warning("%s: noted as finished at the next start: %s", rec.path, exc)
 
     # -- targets and collisions -----------------------------------------------------------
 
@@ -925,6 +990,8 @@ class _Runner:
         except StaleRecord:
             _log.warning("%s: record superseded; outcome %s dropped", rec.path, outcome.status)
             return
+        if outcome.status not in WAITING:
+            self._tell_finished(rec)
         if outcome.status in self.counts:
             self.counts[outcome.status] += 1
         self.bytes_saved += outcome.bytes_saved
@@ -1014,7 +1081,11 @@ class _Runner:
     def _start_prefetch(self) -> None:
         if self.prefetched is not None:
             return
-        nxt = self._next()
+        try:
+            nxt = self._next()
+        except SharedListError as exc:  # the file in progress can be finished without it
+            _log.warning("the next file is not copied ahead: %s", exc)
+            return
         if nxt is None:
             return
         try:
@@ -1755,6 +1826,7 @@ class _Runner:
             stop_reason=stop_reason,
             waiting_on_subtitles=self._count_waiting(),
             changed_since_start=self._count_changed(),
+            left_to_others=self._count_elsewhere(),
         )
 
     def records(self) -> Iterator[FileRecord]:
@@ -1880,7 +1952,7 @@ def _run_locked(
     if not os.path.isdir(settings.library_root):
         _log.error("library root %s is unreachable; nothing started", settings.library_root)
         return runner.summary(False, STOP_LIBRARY_UNREACHABLE)
-    problem = delivery_problem(settings) or runner.reconcile()
+    problem = delivery_problem(settings) or runner.reconcile() or runner.join_others()
     if problem:
         _log.error("run stopped before any file: %s", problem)
         return runner.summary(False, problem)
@@ -1899,6 +1971,9 @@ def _run_locked(
     except StopRequested:
         stopped_by_deadline = True
         _log.info("stop time reached (%s)", deadline)
+    except SharedListError as exc:
+        stop_reason = str(exc)
+        _log.warning("run stopped: %s", stop_reason)
     finally:
         # A read that hangs on a dead library must not hold up the end; what it leaves in
         # scratch is swept by the next run, unless it is a whole copy.

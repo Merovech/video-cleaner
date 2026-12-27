@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from video_cleaner import credentials as creds
+from video_cleaner import shared
 from video_cleaner.config import Settings, default_config_path
 from video_cleaner.paths import library_overlaps
 from video_cleaner.scratch import LEFT_FREE_BYTES
@@ -258,6 +259,12 @@ class _Doctor:
             return
         yield Check("library_root", True, f"{root} readable")
 
+    def shared_list(self) -> Iterator[Check]:
+        folder = self.settings.shared_list_dir
+        if folder is not None:
+            why = shared.problem(folder)
+            yield Check("shared list", not why, why or f"{folder} reachable")
+
     def writable_dirs(self) -> Iterator[Check]:
         overlaps = dict(library_overlaps(self.settings))
         if overlaps:
@@ -421,6 +428,7 @@ def run_doctor(
         ("gpu", doc.gpu),
         ("scratch space", doc.scratch_space),
         ("library_root", doc.library_root),
+        ("shared list", doc.shared_list),
         ("output dirs", doc.writable_dirs),
         ("config permissions", doc.config_permissions),
         ("keyring", doc.keyring),
