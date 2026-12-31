@@ -720,6 +720,51 @@ def test_auth_rejects_a_blank_value_and_stores_nothing(
     assert cli_store.values == {}
 
 
+# What a terminal puts into an open prompt on its own: focus lost and gained (seen over SSH
+# when the window was left to copy a value) and the marks around a paste.
+FOCUS_OUT, FOCUS_IN = "\x1b[O", "\x1b[I"
+PASTE_START, PASTE_END = "\x1b[200~", "\x1b[201~"
+
+
+def test_auth_drops_what_the_terminal_itself_typed_into_a_prompt(
+    tmp_path: Path, cli_store: MemoryStore
+) -> None:
+    code, output = _auth(
+        tmp_path,
+        input_text=(
+            f"{FOCUS_OUT}{FOCUS_IN}{API}\n"
+            f"{PASTE_START}{USER}{PASTE_END} {FOCUS_OUT}\n"
+            f"{FOCUS_OUT}{FOCUS_IN} {PHRASE} \n"
+        ),
+    )
+    assert code == 0, output
+    assert cli_store.values == {API_KEY: API, USERNAME: USER, PASSWORD: f" {PHRASE} "}
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("control", ["\x1b[A", "\x16", "\x00", "a\tb", "\x7f", "\x9b"])
+def test_auth_stores_nothing_when_a_value_holds_a_control_character(
+    tmp_path: Path, cli_store: MemoryStore, position: int, control: str
+) -> None:
+    typed = [API, USER, PHRASE]
+    typed[position] = f"{typed[position][:3]}{control}{typed[position][3:]}"
+    code, output = _auth(tmp_path, input_text="".join(f"{value}\n" for value in typed))
+    assert code == 2
+    assert "[FAIL]" in output
+    assert (API_KEY, USERNAME, PASSWORD)[position] in output
+    assert "control character" in output
+    assert typed[position][3 + len(control) :] not in output  # never the value
+    assert cli_store.values == {}
+
+
+def test_auth_refuses_a_value_that_is_only_terminal_codes(
+    tmp_path: Path, cli_store: MemoryStore
+) -> None:
+    code, _ = _auth(tmp_path, input_text=f"{API}\n{USER}\n{FOCUS_OUT}{FOCUS_IN}\n")
+    assert code == 2
+    assert cli_store.values == {}
+
+
 def test_auth_status_lists_names_and_never_values(tmp_path: Path, cli_store: MemoryStore) -> None:
     cli_store.values.update({API_KEY: API, PASSWORD: PHRASE})
     code, output = _auth(tmp_path, "--status")
