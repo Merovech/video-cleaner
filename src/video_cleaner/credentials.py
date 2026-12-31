@@ -18,6 +18,7 @@ import os
 import re
 import subprocess  # nosec B404
 import tempfile
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,6 +42,22 @@ PASSWORD = "opensubtitles_password"  # noqa: S105  # nosec B105  (a credential n
 TOKEN = "opensubtitles_token"  # noqa: S105  # nosec B105
 LOGIN_NAMES = (API_KEY, USERNAME, PASSWORD)  # what the user supplies
 ALL_NAMES = (*LOGIN_NAMES, TOKEN)  # `auth --clear` removes all of them (the token is cached)
+
+# What a terminal itself sends into an open prompt: focus lost or gained, when the window is left
+# to copy a value (seen over SSH), and the marks around a paste.
+_TERMINAL_MARKS = re.compile(r"\x1b\[(?:[IO]|20[01]~)")
+
+
+def without_terminal_marks(typed: str) -> str:
+    """*typed* without the codes a terminal adds by itself."""
+    return _TERMINAL_MARKS.sub("", typed)
+
+
+def has_control_characters(value: str) -> bool:
+    """Whether *value* holds a control character: a key press or a terminal code that a prompt
+    took as text, never part of a login value."""
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
 
 CREDENTIALS_FILE_NAME = "credentials.json"
 DEFAULT_SYSTEM_ROOT = "C:/Windows"
