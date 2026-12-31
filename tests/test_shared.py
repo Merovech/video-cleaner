@@ -14,7 +14,7 @@ import pytest
 from typer.testing import CliRunner
 
 from helpers import make_info
-from video_cleaner import moving, planning, scratch, shared
+from video_cleaner import moving, pieces, planning, scratch, shared
 from video_cleaner.cli import app
 from video_cleaner.config import ConfigError, Settings, add_setting, load_settings
 from video_cleaner.doctor import run_doctor
@@ -252,11 +252,10 @@ def test_sharing_takes_what_was_begun_here(
     monkeypatch.setattr(shared, "machine_name", lambda: "DESKTOP")
     folder = tmp_path / "nas" / "list"
     done = _share(tmp_path, settings, folder)
-    assert (done.name, done.taken, done.finished, done.lost) == ("DESKTOP", 4, 1, ())
+    assert (done.name, done.taken, done.finished, done.lost) == ("DESKTOP", 3, 1, ())
     entries = SharedList(folder, "1" * 32, "LAPTOP").entries().values()
     assert {entry.film: entry.finished for entry in entries} == {
         "Half.mkv": False,
-        "Again.mkv": False,
         "Copied.mkv": False,  # its copy is on this disk already
         "Done.mkv": True,
     }
@@ -271,7 +270,7 @@ def test_sharing_only_adds_its_line_to_the_config(tmp_path: Path, settings: Sett
     assert after == f"{before}\nshared_list_dir = '{folder}'\n"
     now = _load(tmp_path)
     assert now == replace(settings, shared_list_dir=folder)
-    assert _share(tmp_path, now, folder).taken == 4  # again: nothing changes
+    assert _share(tmp_path, now, folder).taken == 3  # again: nothing changes
     assert _config_file(tmp_path).read_text(encoding="utf-8") == after
 
 
@@ -282,7 +281,7 @@ def test_sharing_says_what_another_machine_took_before(tmp_path: Path, settings:
     SharedList(folder, "1" * 32, "LAPTOP").take(_film("Half.mkv", 2))
     done = _share(tmp_path, settings, folder)
     assert [(rec.path.name, entry.machine) for rec, entry in done.lost] == [("Half.mkv", "LAPTOP")]
-    assert done.taken == 3
+    assert done.taken == 2
 
 
 def test_a_machine_without_work_can_share(tmp_path: Path, settings: Settings) -> None:
@@ -380,6 +379,60 @@ def _moved(tmp_path: Path, settings: Settings) -> tuple[Settings, moving.Exporte
     return load_settings(None, env), exported
 
 
+def _taken_by_sharing(tmp_path: Path, settings: Settings) -> set[str]:
+    folder = tmp_path / "nas" / "list"
+    _share(tmp_path, settings, folder)
+    return {entry.film for entry in SharedList(folder, "1" * 32, "LAPTOP").entries().values()}
+
+
+def _save_pieces(settings: Settings, name: str) -> None:
+    """A checkpoint of encoded pieces for the film *name*, as a stopped run leaves it."""
+    with State.open(settings.state_db) as state:
+        (rec,) = [rec for rec in state.records() if rec.path.name == name]
+    root = scratch.prepare_tool_scratch(settings.scratch_dir)
+    folder = scratch.work_folder(root, rec.path, rec.size, rec.mtime) / scratch.PIECES_FOLDER
+    folder.mkdir(parents=True)
+    key = pieces.Key(((rec.size, rec.mtime),), "slow", 95.0, 16, 24, "ffmpeg")
+    pieces.save(folder, pieces.Checkpoint(key, 20, 0.5, 100.0, encoded=True))
+
+
+def test_a_film_to_be_tried_again_is_taken_if_its_copy_is_here(
+    tmp_path: Path, settings: Settings
+) -> None:
+    _keep_copy(settings, "Again.mkv")
+    assert "Again.mkv" in _taken_by_sharing(tmp_path, settings)
+
+
+def test_a_film_to_be_tried_again_is_taken_if_encoded_pieces_are_here(
+    tmp_path: Path, settings: Settings
+) -> None:
+    _save_pieces(settings, "Again.mkv")
+    assert "Again.mkv" in _taken_by_sharing(tmp_path, settings)
+
+
+@pytest.mark.parametrize("status", [Status.COPYING, Status.ENCODING, Status.VERIFYING])
+def test_what_a_killed_run_left_with_nothing_kept_is_not_taken(
+    tmp_path: Path, settings: Settings, status: Status
+) -> None:
+    with State.open(settings.state_db) as state:
+        state.set_status(settings.library_root / "Again.mkv", status)
+    assert "Again.mkv" not in _taken_by_sharing(tmp_path, settings)
+
+
+def test_a_claim_already_held_stays_when_nothing_is_kept(
+    tmp_path: Path, settings: Settings
+) -> None:
+    folder = tmp_path / "nas" / "list"
+    _keep_copy(settings, "Again.mkv")
+    _share(tmp_path, settings, folder)
+    with State.open(settings.state_db) as state:
+        desktop = shared.open_list(_load(tmp_path), state)
+        assert desktop is not None
+        adopted = desktop.adopt(state, lambda rec: False)
+    assert adopted.taken == 3  # Half, Again and Done: held before, so still this machine's
+    assert "Again.mkv" in {entry.film for entry in desktop.entries().values()}
+
+
 def test_the_other_machine_shares_the_list_after_an_import(
     tmp_path: Path, settings: Settings
 ) -> None:
@@ -393,7 +446,7 @@ def test_the_other_machine_shares_the_list_after_an_import(
         laptop = shared.open_list(there, new_state)
         assert laptop is not None
         taken = {rec.path.name for rec in new_state.records() if not laptop.take(rec).mine}
-    assert taken == {"Half.mkv", "Again.mkv", "Copied.mkv", "Done.mkv"}
+    assert taken == {"Half.mkv", "Copied.mkv", "Done.mkv"}
 
 
 def test_an_export_without_a_shared_list_says_so(tmp_path: Path, settings: Settings) -> None:
@@ -466,15 +519,15 @@ def cli(tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> 
 def test_share_and_status(cli: Callable[..., str], tmp_path: Path) -> None:
     folder = tmp_path / "nas" / "list"
     text = cli("share", str(folder))
-    assert "DESKTOP" in text and "4 films" in text and "1 finished" in text
+    assert "DESKTOP" in text and "3 films" in text and "1 finished" in text
     laptop = SharedList(folder, "1" * 32, "LAPTOP")
     laptop.take(_film("Big.mkv", 1))
     laptop.take(_film("Other.mkv")).path.write_bytes(b"")
     text = cli("status")
-    assert "DESKTOP (this machine): 4 films, 1 finished" in text
+    assert "DESKTOP (this machine): 3 films, 1 finished" in text
     assert "LAPTOP: 1 film, 0 finished" in text
     assert "1 entry cannot be read" in text
-    # Half, Again and Copied are this machine's; Big is the laptop's.
+    # Half and Copied are this machine's, Again is anybody's; Big is the laptop's.
     assert "Queue: 3 files left; 1 file left to other machines" in text.replace(
         "Paused: Half.mkv (49% encoded); it is carried on with first. ", ""
     )

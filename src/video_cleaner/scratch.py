@@ -38,6 +38,9 @@ from video_cleaner.paths import is_under
 from video_cleaner.paths import name_key as _key
 from video_cleaner.progress import Progress, Reporter
 
+# In a file's work folder: the encoded pieces and their checkpoint, all that a paused file keeps.
+PIECES_FOLDER = "pieces"
+
 _log = logging.getLogger(__name__)
 
 _MIB = 2**20
@@ -156,6 +159,14 @@ def _read_record(dest: Path) -> dict[str, object] | None:
     except (OSError, ValueError):
         return None
     return record if isinstance(record, dict) and record.get("size") == size else None
+
+
+def work_folder(scratch_root: Path, path: Path, size: int, mtime: float) -> Path:
+    """The scratch folder of exactly this original: another size or mtime gives another one."""
+    digest = hashlib.sha1(
+        f"{path}|{size}|{mtime}".encode("utf-8", "surrogatepass"), usedforsecurity=False
+    )
+    return scratch_root / f"work-{digest.hexdigest()[:12]}"
 
 
 def copy_path(root: Path, src: Path) -> Path:

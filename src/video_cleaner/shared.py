@@ -29,14 +29,20 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from video_cleaner import planning
+from video_cleaner import pieces, planning
 from video_cleaner.atomicio import read_bytes_capped, write_bytes_atomic
 from video_cleaner.config import ConfigError, Settings, add_setting
 from video_cleaner.instancelock import AlreadyRunning, instance_lock, lock_path_for
 from video_cleaner.logging_setup import printable
 from video_cleaner.paths import OutputInLibrary, name_key, outputs_outside_library, record_key
-from video_cleaner.scratch import copy_path, is_kept_copy, tool_scratch
-from video_cleaner.state import WAITING, FileRecord, State, StateError, Status
+from video_cleaner.scratch import (
+    PIECES_FOLDER,
+    copy_path,
+    is_kept_copy,
+    tool_scratch,
+    work_folder,
+)
+from video_cleaner.state import IN_PROGRESS, WAITING, FileRecord, State, StateError, Status
 
 _log = logging.getLogger(__name__)
 
@@ -158,19 +164,27 @@ class SharedList:
         found = ((name, self._read(self._folder / name)) for name in names)
         return {name: entry for name, entry in found if entry is not None}
 
-    def adopt(self, state: State, has_copy: Callable[[FileRecord], bool]) -> Adopted:
+    def adopt(self, state: State, has_work: Callable[[FileRecord], bool]) -> Adopted:
         """Take the films this machine has begun or finished, as far as it does not have them:
-        those from before it shared the list, and those it could not note at the time."""
+        those from before it shared the list, and those it could not note at the time.
+
+        A film that waits to be tried again, or was left by a killed run, counts as begun only if
+        something of it is kept here (*has_work*): without, another machine can do it as well,
+        and this one would get to it after everything else."""
         known = self.entries()
         taken = finished = 0
         lost: list[tuple[FileRecord, Entry]] = []
         for rec in state.records():
             if rec.decision not in planning.WORK_DECISIONS:
                 continue
-            if rec.status is Status.PENDING and not has_copy(rec):
+            if rec.status is Status.PENDING and not has_work(rec):
                 continue
             done = rec.status in _DONE
-            entry = known.get(_entry_name(rec)) or self.take(rec)
+            entry = known.get(_entry_name(rec))
+            if entry is None:
+                if rec.status in _OPEN_TO_ALL and not has_work(rec):
+                    continue
+                entry = self.take(rec)
             if not entry.mine:
                 if not done:
                     lost.append((rec, entry))
@@ -251,6 +265,7 @@ class SharedList:
 
 
 _DONE = (Status.COMPLETED, Status.LEFT_ALONE, Status.FLAGGED)
+_OPEN_TO_ALL = (Status.RETRY, *IN_PROGRESS)  # taken only if something of it is kept here
 
 
 def open_list(settings: Settings, state: State) -> SharedList | None:
@@ -301,12 +316,19 @@ def set_up(settings: Settings, folder: Path, config_path: Path) -> Sharing:
                 with State.open(settings.state_db) as state:
                     shared = SharedList(folder, state.machine_id(), machine_name())
                     root = tool_scratch(settings.scratch_dir)
-                    adopted = shared.adopt(state, lambda rec: has_copy(root, rec))
+                    adopted = shared.adopt(state, lambda rec: has_work(root, rec))
             if current is None:
                 add_setting(config_path, SETTING, folder)
     except (OutputInLibrary, AlreadyRunning, StateError, ConfigError, OSError) as exc:
         raise SharedListError(str(exc)) from exc
     return Sharing(adopted.taken, adopted.finished, adopted.lost, machine_name())
+
+
+def has_work(scratch_root: Path, rec: FileRecord) -> bool:
+    """Whether this machine has something of *rec* to carry on from: a copy of an original, or
+    encoded pieces."""
+    folder = work_folder(scratch_root, rec.path, rec.size, rec.mtime) / PIECES_FOLDER
+    return has_copy(scratch_root, rec) or bool(pieces.saved_share(folder))
 
 
 def has_copy(scratch_root: Path, rec: FileRecord) -> bool:

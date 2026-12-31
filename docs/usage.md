@@ -98,9 +98,10 @@ made if needed. From then on the machines divide the films among themselves:
   is copied, so its copy is only ever on one disk. A machine that is stopped, switched off or fails
   at a film keeps it, and carries on with it when it runs again. The others take films that nobody
   has.
-- **What was begun before `share`** (paused, to be tried again, copied ahead) and what is finished
-  belongs to the machine that did it. If another machine had taken such a film already, it is left
-  to that one, and its copy is removed from scratch here.
+- **What was begun before `share`** (paused, copied ahead) and what is finished belongs to the
+  machine that did it. A film that waits to be tried again belongs to it only if its copy or
+  encoded pieces are still there; otherwise any machine can take it. If another machine had taken
+  such a film already, it is left to that one, and its copy is removed from scratch here.
 - **`status`** lists the machines, with how many films each has taken and finished. Which films are
   finished is known to all, but the finished files stay on the machine that made them, and so do its
   `report` and manifest.
