@@ -93,6 +93,7 @@ from video_cleaner.progress import Progress, Reporter, report_done
 from video_cleaner.quality import VmafError
 from video_cleaner.scratch import (
     MARKER_NAME,
+    PIECES_FOLDER,
     CopyResult,
     DiskFull,
     Prefetcher,
@@ -106,8 +107,9 @@ from video_cleaner.scratch import (
     prepare_tool_scratch,
     record_path,
     tool_scratch,
+    work_folder,
 )
-from video_cleaner.shared import SharedList, SharedListError, has_copy, open_list
+from video_cleaner.shared import SharedList, SharedListError, has_work, open_list
 from video_cleaner.state import (
     IN_PROGRESS,
     WAITING,
@@ -166,8 +168,6 @@ _HHMM = re.compile(r"(\d{1,2}):(\d{2})")
 # the startup sweep removes every one of them and touches nothing else.
 _COPY_NAME = re.compile(r"[0-9a-f]{8}-.+")
 _WORK_NAME = re.compile(r"work-[0-9a-f]{12}|calibration")
-# In a file's work folder: the encoded pieces and their checkpoint, all that a paused file keeps.
-PIECES_FOLDER = "pieces"
 # How long the end of a run waits for the background copy to notice it is not wanted any more.
 _PREFETCH_STOP_S = 5.0
 
@@ -498,12 +498,8 @@ class _FileJob:
 
 
 def _work_folder(settings: Settings, rec: FileRecord) -> Path:
-    """The scratch folder of exactly this original: another size or mtime gives another one."""
-    digest = hashlib.sha1(
-        f"{rec.path}|{rec.size}|{rec.mtime}".encode("utf-8", "surrogatepass"),
-        usedforsecurity=False,
-    )
-    return tool_scratch(settings.scratch_dir) / f"work-{digest.hexdigest()[:12]}"
+    """The scratch folder of the original of *rec* (see `scratch.work_folder`)."""
+    return work_folder(tool_scratch(settings.scratch_dir), rec.path, rec.size, rec.mtime)
 
 
 def _clear_work_folder(folder: Path, keep_pieces: bool) -> None:
@@ -874,7 +870,7 @@ class _Runner:
             self.shared = open_list(self.settings, self.state)
             if self.shared is None:
                 return ""
-            adopted = self.shared.adopt(self.state, lambda rec: has_copy(self.scratch_root, rec))
+            adopted = self.shared.adopt(self.state, lambda rec: has_work(self.scratch_root, rec))
             self.elsewhere.update(self.shared.elsewhere(self.state))
         except SharedListError as exc:
             return str(exc)
